@@ -183,6 +183,7 @@ limitations under the License.
 #include "xla/service/cpu/cpu_aot_loader.h"
 #include "xla/service/cpu/cpu_executable.h"
 #include "xla/service/cpu/cpu_float_support.h"
+#include "xla/backends/cpu/transforms/cpu_priority_fusion.h"
 #include "xla/service/cpu/cpu_instruction_fusion.h"
 #include "xla/service/cpu/cpu_layout_assignment.h"
 #include "xla/service/cpu/cpu_multi_output_fusion.h"
@@ -1078,9 +1079,17 @@ absl::Status CpuCompiler::RunHloPassesAfterLayoutAssn(
   AliasInfo alias_info;
   bool use_multi_output_fusion =
       options::UseMultiOutputFusion(module->config());
-  pipeline.AddPass<CpuInstructionFusion>(
-      &alias_info,
-      /*may_duplicate=*/!use_multi_output_fusion);
+  if (options::UsePriorityFusion(module->config())) {
+    // Cost-model-driven fusion, off by default. Enable with
+    // --xla_backend_extra_options=xla_cpu_priority_fusion=true.
+    pipeline.AddPass<CpuPriorityFusion>(
+        &alias_info,
+        /*may_duplicate=*/!use_multi_output_fusion);
+  } else {
+    pipeline.AddPass<CpuInstructionFusion>(
+        &alias_info,
+        /*may_duplicate=*/!use_multi_output_fusion);
+  }
 
   bool use_experimental_loop_fusion =
       options::UseExperimentalLoopFusion(module->config());

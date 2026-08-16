@@ -52,6 +52,13 @@ bool IsMsanEnabled(const HloModuleConfig& config) {
 #endif
 }
 
+bool UsePriorityFusion(const HloModuleConfig& config) {
+  const auto& extra_options_map =
+      config.debug_options().xla_backend_extra_options();
+  auto it = extra_options_map.find(kPriorityFusion);
+  return it != extra_options_map.end() && it->second == "true";
+}
+
 bool VectorizedReduceDisabled(const HloModuleConfig& config) {
   const auto& extra_options_map =
       config.debug_options().xla_backend_extra_options();

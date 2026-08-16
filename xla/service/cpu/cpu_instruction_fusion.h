@@ -45,6 +45,10 @@ class CpuInstructionFusion : public InstructionFusion {
     return kLargeConstantThresholdBytes;
   }
 
+  // Per-opcode cheap/expensive classification for CPU. Public so that
+  // CpuPriorityFusion can reuse this table rather than fork it.
+  static bool IsExpensive(const HloInstruction& instruction);
+
  protected:
   FusionDecision ShouldFuse(HloInstruction* consumer,
                             int64_t operand_index) override;
@@ -63,8 +67,6 @@ class CpuInstructionFusion : public InstructionFusion {
   }
 
  private:
-  static bool IsExpensive(const HloInstruction& instruction);
-
   HloInstruction* FuseInstruction(HloInstruction* fusion_instruction,
                                   HloInstruction* producer) override;
 

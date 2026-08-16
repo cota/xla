@@ -57,6 +57,7 @@ inline constexpr absl::string_view kDisablePlatformDependentMath =
 inline constexpr absl::string_view kDisableTiledEmitter =
     "xla_cpu_disable_tiled_emitter";
 inline constexpr absl::string_view kXlaCpuEnableMsan = "xla_cpu_enable_msan";
+inline constexpr absl::string_view kPriorityFusion = "xla_cpu_priority_fusion";
 
 bool OptimizeForSizeRequested(const HloModuleConfig& config);
 bool IsMsanEnabled(const HloModuleConfig& config);
@@ -76,6 +77,11 @@ bool FlattenAfterFusion(const HloModuleConfig& config);
 bool UseMultiOutputFusion(const HloModuleConfig& config);
 bool EnableTiledEmitter(const HloModuleConfig& config);
 bool EnableExperimentalTiling(const HloModuleConfig& config);
+
+// Whether to replace CpuInstructionFusion with the cost-model-driven
+// CpuPriorityFusion. Off unless xla_cpu_priority_fusion=true is passed in
+// xla_backend_extra_options.
+bool UsePriorityFusion(const HloModuleConfig& config);
 
 }  // namespace xla::cpu::options
 

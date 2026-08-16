@@ -1,12 +1,13 @@
 ================================================================================
 PROBLEM.txt — Adopt XLA:GPU's PriorityFusion mechanism for XLA:CPU
 ================================================================================
-STATUS:    P3 COMPLETE. xla/backends/cpu/model/{cpu_hlo_cost_analysis,
-           cpu_performance_model}.{h,cc} + tests exist and pass. All 10 model
-           constants are runtime flags (D4); see CpuCostModelOptions.
-           NEXT ACTION: P4 — xla/backends/cpu/transforms/cpu_priority_fusion,
-           flag-gated OFF, porting EVERY veto from section 4 (the softmax
-           duplication rule is a CORRECTNESS item, not a perf item).
+STATUS:    P4 COMPLETE. xla/backends/cpu/transforms/cpu_priority_fusion.{h,cc}
+           exists with 14 passing tests, is registered in cpu_compiler.cc, and
+           is OFF unless
+           --xla_backend_extra_options=xla_cpu_priority_fusion=true.
+           Every veto from section 4 is ported; see D18 for the tick list.
+           NEXT ACTION: P5-a — run the CPU suite with the flag ON and triage.
+           Then P5-b (benchmark sweep) and P5-c (tuning loop).
 UPDATED:   2026-08-16
 BRANCH:    pf-cpu
 BASE SHA:  75216e7027
@@ -637,6 +638,78 @@ explained before it is accepted.
             the P2 gate, when the GPU subclass is real and the count is known
             to be final rather than predicted. If P2 needs even one hook that
             mutates queue state, fall back to D8 option (a).
+2026-08-16  D21: PRE-EXISTING TEST FAILURES ON THIS BOX. Baseline for
+            //xla/backends/cpu/... + //xla/service/cpu/... is
+            260 pass / 11 fail. All 11 fail identically with the code stashed,
+            and none of them involves fusion. P5-a MUST diff against this list,
+            not against zero:
+              backends/cpu/codegen:computation_kernel_emitter_test
+              backends/cpu/codegen:fusion_emitter_test
+              backends/cpu/codegen:scatter_kernel_emitter_test
+              backends/cpu/codegen/dot:dot_kernel_emitter_test
+              backends/cpu/codegen/elemental:concatenate_kernel_emitter_test
+              backends/cpu/codegen/tiled:tiled_kernel_test
+              backends/cpu/testlib:elemental_kernel_emitter_test
+              backends/cpu/testlib:kernel_runner_test_py
+                -> all eight: ModuleNotFoundError: No module named 'jax'
+              service/cpu:metrics_test
+                -> RecordsCpuCompilerStacktrace, metric never recorded
+              service/cpu/tests/restricted:onednn_convolution_test
+              service/cpu/tests/restricted:onednn_matmul_test
+                -> oneDNN rewrite tests
+            Re-verify this list if the machine's python environment changes.
+2026-08-16  D18: P4 veto tick list. Everything section 4 asked to preserve,
+            and where it went in cpu_priority_fusion.cc:
+              CanBeLoopFused allowlist        -> CanBeLoopFused, used by
+                                                 IsFusible and CanFuse
+              IsExpensive                     -> BOTH: a cost weight in
+                                                 CpuHloCostAnalysis (P3) AND
+                                                 still the expensive-producer-
+                                                 into-reusing-consumer veto,
+                                                 because the cost model prices
+                                                 duplication ACROSS consumers
+                                                 but not re-reads WITHIN one
+              dot+add -> kOutput              -> CanBeOutputFused in CanFuse
+                                                 plus CpuPriorityFusion::
+                                                 ChooseKind
+              small matrix-vector dot, 16KB   -> CanFuse, kFusionThresholdBytes
+              concat > 8 operands             -> IsConcatenateVeto
+              minor-dim concat, dim >= 128    -> IsMinorDimConcatenate
+              kMaxReductionsInFusion = 5      -> CanFuse
+              FusionNodeIndexingEvaluation /
+                CodeDuplicationTooHigh        -> CanFuse, rebuilt lazily and
+                                                 dropped in
+                                                 InvalidateBackendCaches
+              instructions_to_skip_           -> ComputeInstructionsToSkip,
+                                                 called from RunImpl
+              non-scalar constants            -> CanFuse and CanFuseConstant
+              constant into non-fusion user   -> CanFuseConstant
+              producer is itself a fusion     -> CanFuse (CPU does not merge
+                                                 fusion into fusion)
+              in-place op semantics           -> ShouldFuseInPlaceOp in CanFuse
+              *** softmax duplication ***     -> HARD VETO, see D19
+            Two vetoes have no CanFuse equivalent because the base class
+            already owns them: "don't fuse into the root" and the cycle check.
+2026-08-16  D19: the softmax correctness hazard is a HARD VETO, deliberately
+            not a cost term. IsCoupledReductionShiftExpProducer() is copied
+            verbatim from cpu_instruction_fusion.cc and, unlike there (where it
+            only adds the producer to a do-not-duplicate set), here it forbids
+            fusing that producer at all. Rationale: CpuInstructionFusion only
+            needed to stop DUPLICATION, and its structure gave it a natural
+            place to express that; PriorityFusion has no equivalent, and a
+            producer matching this pattern has >= 2 users by construction, so
+            "do not fuse it" and "do not duplicate it" coincide. Regression
+            test: CpuPriorityFusionTest.
+            DoesNotDuplicateAStableSoftmaxShiftProducer. This test asserts a
+            semantic property (the multiply still exists exactly once), not a
+            fusion shape, so it stays valid if the cost model is retuned.
+2026-08-16  D20 (answers Q6): with multi-output fusion enabled, may_duplicate
+            is false and CpuPriorityFusion applies a HARD VETO on fusing any
+            producer with more than one user, rather than a large duplication
+            penalty. A penalty is the more natural cost-model answer, but
+            CpuMultiOutputFusion runs after this pass and needs the
+            un-duplicated graph as an input, so "mostly not duplicated" is not
+            good enough. Revisit if MOF ever becomes the default.
 2026-08-16  D15: count_multiple_input_accesses = false for the CPU cost
             analysis. HloCostAnalysis can either count an input read N times as
             N reads or as one. On CPU the second and later reads of a buffer
@@ -738,6 +811,14 @@ explained before it is accepted.
             finding: D16. Every constant is reachable from the command line as
             --xla_backend_extra_options=xla_cpu_pf_<name>=<value>; the key
             names are the k*Key constants on CpuCostModelOptions.
+            Commit 970e0e64c7.
+2026-08-16  P4 DONE. xla/backends/cpu/transforms/cpu_priority_fusion.{h,cc}
+            + 14 tests, all passing. Registered in cpu_compiler.cc behind
+            options::UsePriorityFusion(), default OFF. Veto tick list: D18.
+            Softmax correctness veto: D19. Q6 answered: D20.
+            GATE: CPU suite with the flag OFF is 260 pass / 11 fail, and all
+            11 failures are pre-existing and unrelated -- see D21, which P5-a
+            must diff against.
 
 BASELINE NUMBERS (P0-c, 2026-08-16, unpinned, 7 reps, median)
   Recorded in pf_results/baseline-a and pf_results/baseline-b. Noise floor

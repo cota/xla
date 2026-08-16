@@ -156,3 +156,47 @@ xla_test(
         "@com_google_googletest//:gtest_main",
     ],
 )
+
+cc_library(
+    name = "cpu_priority_fusion",
+    srcs = ["cpu_priority_fusion.cc"],
+    hdrs = ["cpu_priority_fusion.h"],
+    deps = [
+        "//xla:shape_util",
+        "//xla/backends/cpu/model:cpu_hlo_cost_analysis",
+        "//xla/backends/cpu/model:cpu_performance_model",
+        "//xla/codegen/emitters:elemental_hlo_to_mlir",
+        "//xla/hlo/analysis:alias_info",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/transforms:priority_fusion_base",
+        "//xla/service:fusion_node_indexing_evaluation",
+        "//xla/service:hlo_cost_analysis",
+        "//xla/service:hlo_module_config",
+        "//xla/service:instruction_fusion",
+        "//xla/service/cpu:cpu_instruction_fusion",
+        "//xla/service/cpu:cpu_options",
+        "//xla/tsl/platform:env",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+xla_cc_test(
+    name = "cpu_priority_fusion_test",
+    srcs = ["cpu_priority_fusion_test.cc"],
+    deps = [
+        ":cpu_priority_fusion",
+        "//xla/hlo/analysis:alias_info",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/tsl/platform:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
