@@ -5,13 +5,14 @@ Pools all reps from two same-configuration tags (which by construction differ
 only by noise), then resamples to answer: "with N reps per tag, how big does a
 geomean speedup have to be before it is not noise?"
 """
-import itertools
+import argparse
 import json
 import math
 import pathlib
 import random
 import statistics
-import sys
+
+import pf_bench
 
 REPO = pathlib.Path(__file__).resolve().parent
 RESULTS = REPO / "pf_results"
@@ -47,8 +48,26 @@ def trial(data, n, rng):
 
 
 def main():
-    tags = sys.argv[1:] or ["baseline-a", "baseline-b"]
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("tags", nargs="*", default=["baseline-a", "baseline-b"])
+    ap.add_argument("--only", default=None,
+                    help="comma-separated benchmark names to restrict to; "
+                         "use 'fast' for pf_bench.FAST_SET. Lets the noise "
+                         "floor for a new subset be recomputed from existing "
+                         "samples, with no re-measurement.")
+    args = ap.parse_args()
+    tags = args.tags or ["baseline-a", "baseline-b"]
     data = pool(tags)
+    if args.only:
+        if args.only == "fast":
+            keep = set(pf_bench.FAST_SET)
+        else:
+            keep = set(args.only.split(","))
+        missing = keep - set(data)
+        if missing:
+            raise SystemExit(f"not present in {tags}: {sorted(missing)}")
+        data = {k: v for k, v in data.items() if k in keep}
     n_samples = min(len(v) for v in data.values())
     print(f"pooled tags {tags}: {len(data)} benchmarks, {n_samples} samples each\n")
     print(f"{'reps/tag':>9} {'p50 |dev|':>10} {'p90 |dev|':>10} {'p99 |dev|':>10}"

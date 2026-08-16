@@ -485,28 +485,46 @@ HARNESS: ./pf_bench.py at the repo root. BUILT AND WORKING (2026-08-16).
 Same-config vs same-config geomean deviation from 1.000, by rep count. A change
 must EXCEED the p99 column to be a result rather than noise:
 
+Current 5-benchmark iteration set (after the drop described below):
+
     reps/tag   p50 dev   p90 dev   p99 dev  =>  detection threshold
-        1        1.06%     2.56%     3.96%      4.0%
-        2        0.75%     1.81%     2.80%      2.8%
-        3        0.66%     1.59%     2.53%      2.5%
-        4        0.54%     1.30%     1.99%      2.0%
-        5        0.49%     1.18%     1.83%      1.8%
-        7        0.39%     0.94%     1.47%      1.5%
+        1        1.15%     2.69%     4.01%      4.0%
+        2        0.80%     1.91%     2.88%      2.9%
+        3        0.74%     1.74%     2.60%      2.6%
+        4        0.61%     1.40%     2.11%      2.1%
+        5        0.55%     1.37%     2.04%      2.0%
+        7        0.41%     1.10%     1.68%      1.7%
+
+For reference, the original 8-benchmark set was slightly BETTER: 2.5% at 3 reps
+and 1.47% at 7. Averaging 8 ratios damps noise more effectively than averaging
+5, even though three of the eight were individually the noisiest. So the drop
+cost ~0.2pp of geomean sensitivity. It is still correct — the point of the drop
+was signal quality, not noise (see below) — but it means restoring the set to
+~8 members buys back real sensitivity, which is the main argument for doing the
+full-suite baseline reasonably soon.
+
+Recompute this table for any new subset with:
+    ./pf_noise.py baseline-a baseline-b --only fast
+No re-measurement needed; it re-pools the existing samples.
 
 WORKING RULES:
-  - 7 reps (~9 min/tag) for any decision or commit. Threshold: 1.5% geomean.
-  - 3 reps (~4 min/tag) for quick triage only. Threshold: 2.5% geomean.
+  - 7 reps (~6 min/tag on the 5-set) for any decision or commit.
+    Threshold: 1.7% geomean.
+  - 3 reps for quick triage only. Threshold: 2.6% geomean.
   - Diminishing returns past 5 reps; going beyond 7 is rarely worth the time.
   - PER-BENCHMARK numbers are much noisier than the geomean: same-vs-same ranged
     0.973x-1.018x (exec) and 0.959x-1.018x (compile) at 7 reps. So a
     single-benchmark claim needs ~3% (exec) / ~5% (compile). TRUST THE GEOMEAN,
     DISTRUST INDIVIDUAL BENCHMARKS. This is why the geomean is the ranking
     metric in the first place.
-  - The three sub-millisecond benchmarks (layer_norm 0.14ms, sum_axis 0.24ms,
-    mean_axis 0.25ms) carry 10-15% within-tag spread and are substantially
-    measuring harness overhead. They stay in the FULL suite but consider
-    dropping them from the iteration set so three toy cases stop outvoting
-    resnet50 and gemma3 in an 8-benchmark geomean.
+  - DONE (user decision, 2026-08-16): the three sub-millisecond benchmarks
+    (layer_norm 0.14ms, sum_axis 0.24ms, mean_axis 0.25ms) are DROPPED from the
+    iteration set. They carried 10-15% within-tag spread, were substantially
+    measuring harness overhead, and let three toy cases outvote resnet50 and
+    gemma3 in the geomean. They REMAIN in the full suite.
+    The iteration set is therefore down to 5 and WANTS 2-3 MORE: fusion-
+    sensitive, comfortably above 1ms. Choose them from the full-suite baseline
+    rather than by guessing — that is the main reason to run it.
 
 DO NOT PIN (tested and rejected). `--pin` exists in pf_bench.py, but:
   - It does NOT reduce variance. Bootstrap thresholds are identical to within
@@ -565,6 +583,10 @@ explained before it is accepted.
             than answer a question, STOP and fall back to sharing only the
             queue, or to not sharing at all. Sharing is a means to correctness,
             not the goal; do not defend it past the point where it pays.
+2026-08-16  D9 (user decision): drop layer_norm / sum_axis / mean_axis from the
+            iteration set now; choose replacements after the full-suite
+            baseline rather than by guessing. The full-suite baseline itself
+            can wait — it is not a blocker for P1.
 
 ================================================================================
 9. PROGRESS LOG   (append newest at the bottom; include commit SHAs)
@@ -581,6 +603,10 @@ explained before it is accepted.
             absolute baselines above. Tested and REJECTED NUMA pinning as a
             variance fix — it does not reduce noise and it moves the operating
             point. P0 gate met; ready for P1.
+2026-08-16  Dropped the three sub-millisecond benchmarks from the iteration set
+            per user decision (D9). Set is now 5; replacements deferred until
+            the full-suite baseline exists. Noise table in section 7 updated
+            for the 5-set, recomputed from the existing samples.
 
 BASELINE NUMBERS (P0-c, 2026-08-16, unpinned, 7 reps, median)
   Recorded in pf_results/baseline-a and pf_results/baseline-b. Noise floor

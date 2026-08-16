@@ -43,16 +43,22 @@ HLO_DIR = REPO / "xla/backends/cpu/benchmarks/hlo"
 HUGE_HLO_DIR = REPO / "xla/backends/cpu/benchmarks/huge_hlo"
 RESULTS = REPO / "pf_results"
 
-# Iteration subset: fusion-sensitive and reasonably quick. Revise once baseline
-# data exists (PROBLEM.txt section 7).
+# Iteration subset: fusion-sensitive and reasonably quick.
+#
+# layer_norm_1x4096x768_bf16 (0.14ms), sum_axis_1x4096x1024_bf16 (0.24ms) and
+# mean_axis_1x4096x1024_bf16 (0.25ms) were REMOVED on 2026-08-16. At sub-
+# millisecond they carried 10-15% within-tag spread and were largely measuring
+# harness overhead, so three toy cases were outvoting resnet50 and gemma3 in the
+# geomean. They remain in the "full" set.
+#
+# TODO: this set is down to 5 and wants 2-3 more fusion-sensitive, >1ms
+# benchmarks. Pick them from the full-suite baseline (PROBLEM.txt section 7)
+# rather than by guessing.
 FAST_SET = [
     "gemma3_1b_flax_call",
     "dlrm_keras_jax_f32_train_step",
     "resnet50_keras_jax_f32",
-    "layer_norm_1x4096x768_bf16",
     "mha_block_1x12x128x64_bf16",
-    "sum_axis_1x4096x1024_bf16",
-    "mean_axis_1x4096x1024_bf16",
     "jax.b380442861",
 ]
 
