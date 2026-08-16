@@ -11,7 +11,12 @@ STATUS:    P5 GATE MET; PLATEAU REACHED. Full suite, 34 benchmarks, 3 reps:
            regimes. That makes the win real but fragile and machine-specific.
            Five tuning rounds; nothing beat the near-default config (D25, D29).
            Q7 ANSWERED (user, 2026-08-16): keep the default OFF and build the
-           code-size cost term. Done -- D32. Now sweeping it on the full suite.
+           code-size cost term. Done (D32) and TUNED (D33). Best config is
+           code_size_penalty_ns=1, which recovers a large part of the compile
+           regression at NO execution cost:
+               exec    1.054x -> 1.076x  (but see D33: unchanged in truth)
+               compile 0.861x -> 0.922x, worst 0.379x -> 0.495x
+           Default remains OFF per Q7.
 UPDATED:   2026-08-16
 BRANCH:    pf-cpu
 BASE SHA:  75216e7027
@@ -654,6 +659,35 @@ explained before it is accepted.
             the P2 gate, when the GPU subclass is real and the count is known
             to be final rather than predicted. If P2 needs even one hook that
             mutates queue state, fall back to D8 option (a).
+2026-08-16  D33: code_size_penalty_ns TUNED on the full suite. It does what
+            it was built for -- and NOT what the headline number first
+            suggested.
+                penalty   exec      exec worst   compile   compile worst
+                      0   1.054x    0.896x       0.861x    0.379x
+                      1   1.076x    0.950x       0.922x    0.495x
+                     10   1.007x    0.135x       0.935x    0.508x
+            penalty=1 looked like a strict improvement on all four columns.
+            It is not, on execution. The entire apparent exec gain is ONE
+            benchmark, jax.issue.33666.linx.slow_0428.module_0003, which goes
+            54.2us -> 27.8us (spread 0.8%, so the speedup is real, not noise).
+            Excluding it:
+                penalty=0  geomean 1.0563x
+                penalty=1  geomean 1.0571x
+            i.e. IDENTICAL. Independently: 1.054x vs 1.076x is a 2.1%
+            difference, inside the 3.1% p99 threshold, so it was never
+            significant anyway. Two ways of seeing the same thing.
+            THE HONEST CLAIM: code_size_penalty_ns=1 recovers a large part of
+            the compile-time regression AT NO EXECUTION COST. It does not
+            improve execution.
+            The compile improvement is large and concentrated exactly where the
+            problem was: jax.b380427514.dynamic 0.401x -> 0.797x and .regular
+            0.428x -> 0.749x, i.e. the 2.5x worst-case regression becomes about
+            1.3x. Geomean 0.861x -> 0.922x, far outside the ~1.2% compile
+            noise.
+            penalty=10 is too much: it gives up the execution win (1.007x) and
+            destroys one benchmark to 0.135x -- the same failure mode as
+            max_code_duplication=1 (D30), and a reminder that every duplication
+            limit has a cliff.
 2026-08-16  D32 (implements the Q7 decision): added code_size_penalty_ns
             (xla_cpu_pf_code_size_penalty_ns), an equivalent-runtime cost
             charged per instruction a fusion DUPLICATES:
