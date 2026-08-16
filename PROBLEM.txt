@@ -1,16 +1,18 @@
 ================================================================================
 PROBLEM.txt — Adopt XLA:GPU's PriorityFusion mechanism for XLA:CPU
 ================================================================================
-STATUS:    FULL-SUITE RESULT IS A REAL WIN ON EXECUTION AND A REAL
-           REGRESSION ON COMPILE TIME (D26). 34 benchmarks, 3 reps:
-               exec    geomean 1.054x  worst 0.896x
-               compile geomean 0.861x  worst 0.379x
-           The 5-benchmark fast set said 1.000x and was simply the wrong
-           sample -- it contains none of the big winners (D26).
-           OWED BEFORE CLAIMING 1.054x: a same-vs-same noise floor for the
-           FULL set. The 1.7%/2.6% thresholds in section 7 are fast-set only.
-           NEXT ACTION: (1) full-off-b for the full-set noise floor;
-           (2) decide what to do about compile time (D27).
+STATUS:    P5 GATE MET; PLATEAU REACHED. Full suite, 34 benchmarks, 3 reps:
+               exec    geomean 1.054x  (full-set p99 noise = 3.1% -> REAL)
+               compile geomean 0.861x  worst 0.379x  (REAL regression)
+           Suite green (zero new failures vs the D21 baseline, flag ON).
+           *** BUT READ D31 BEFORE ACTING ON THE WIN. *** A large part of it
+           is NOT the cost model working -- it is the fusion shape flipping
+           ParallelTaskAssignment between its 224-way and 15-way partitioning
+           regimes. That makes the win real but fragile and machine-specific.
+           Five tuning rounds; nothing beat the near-default config (D25, D29).
+           NEXT ACTION: P5-d is a USER DECISION -- see section 10, Q7. Do not
+           flip the default without it. If more engineering is wanted, D27's
+           code-size cost term is the principled next piece of work.
 UPDATED:   2026-08-16
 BRANCH:    pf-cpu
 BASE SHA:  75216e7027
@@ -508,6 +510,18 @@ was signal quality, not noise (see below) — but it means restoring the set to
 ~8 members buys back real sensitivity, which is the main argument for doing the
 full-suite baseline reasonably soon.
 
+*** FULL-SET NOISE FLOOR (2026-08-16, 34 benchmarks, full-off vs full-off-b) ***
+
+    reps/tag   p50 dev   p90 dev   p99 dev  =>  detection threshold
+        1        1.29%     3.07%     4.65%      4.6%
+        2        0.92%     2.19%     3.31%      3.3%
+        3        0.92%     2.12%     3.12%      3.1%
+
+NOTE the full set is NOISIER than the fast set (3.1% vs 2.6% at 3 reps) despite
+averaging 34 ratios instead of 5, because several of its members are very noisy
+individually. Same-vs-same WORST per benchmark was 0.738x (exec). Do not assume
+a bigger set is automatically a tighter one -- measure it.
+
 Recompute this table for any new subset with:
     ./pf_noise.py baseline-a baseline-b --only fast
 No re-measurement needed; it re-pools the existing samples.
@@ -641,6 +655,74 @@ explained before it is accepted.
             the P2 gate, when the GPU subclass is real and the count is known
             to be final rather than predicted. If P2 needs even one hook that
             mutates queue state, fall back to D8 option (a).
+2026-08-16  D29: FULL-SET NOISE FLOOR, measured at last (full-off vs
+            full-off-b, same config both sides, ./pf_noise.py bootstrap):
+                reps/tag   p50 dev   p90 dev   p99 dev  => threshold
+                    1        1.29%     3.07%     4.65%     4.6%
+                    2        0.92%     2.19%     3.31%     3.3%
+                    3        0.92%     2.12%     3.12%     3.1%
+            So at 3 reps a full-suite result must beat 3.1%.
+            *** exec 1.054x = 5.4% BEATS 3.1%. The win is REAL. ***
+            compile 0.861x = 13.9% also far exceeds it. Both are results.
+            SURPRISE, worth recording: the full set's floor (3.1% at 3 reps) is
+            WORSE than the fast set's (2.6%), even though it averages 34 ratios
+            instead of 5. More benchmarks did not damp the noise, because
+            several of the added ones are individually far noisier (gemma3 55%,
+            depthwise_conv 38%, jax.b380427514.dynamic 37% within-tag spread).
+            Same-vs-same WORST per benchmark was 0.738x. Section 7's "trust the
+            geomean, distrust individual benchmarks" is if anything understated
+            on the full set.
+2026-08-16  D30: max_code_duplication=1 on the full suite is a BAD TRADE and
+            the D24 reading of duplication was WRONG at full-suite scale.
+                                 exec      compile
+                dup=15 (default) 1.054x    0.861x
+                dup=1            0.968x    0.890x
+            It gives up the entire execution win to buy 3 points of compile
+            time, and it destroys jax.issue.33666.linx.frag_0100.module_0009
+            (1.022x -> 0.138x, i.e. 7x slower) and gemma3_1b_flax_call
+            (1.215x -> 0.889x). Intermediate values do not help either: on
+            jax.b380427514.regular, dup=4 gives 18.3s vs dup=15's 20.0s, only
+            8% better.
+            CONCLUSION: duplication is LOAD-BEARING for the execution win. D24
+            inferred from 3 fast-set benchmarks that duplication was causing
+            the regressions; on 34 benchmarks the opposite is true. Compile
+            time cannot be bought back by restricting duplication -- it needs
+            the cost model to price code size directly (D27).
+2026-08-16  D31: *** WHAT IS ACTUALLY CAUSING THE EXECUTION WIN ***, per
+            P5-c's requirement to explain the mechanism rather than bank an
+            unexplained geomean. This is the most important caveat in the file.
+            Dumped and diffed the optimized HLO for the biggest winners:
+              argsort_axis_1024x512_bf16 (1.680x, the largest and one of the
+              least noisy wins). The flag-ON version has MORE kernels (4 vs 3)
+              and writes an EXTRA 2 MB intermediate. By the cost model's own
+              logic that should be SLOWER. What actually differs:
+                  OFF: select_convert_fusion, outer_dimension_partitions = 224
+                  ON : two fusions, outer_dimension_partitions = 15 each
+              jax.b380427514.regular (1.126x): OFF has 40 kernels at 224
+              partitions plus more at 140/72/70; ON has NOTHING above 18.
+            MECHANISM: parallel_task_assignment.cc:92-97. DefaultCostModel
+            caps parallelism at ceil(sqrt(MaxParallelism())) = 15 for ops it
+            judges I/O bound (flops/bytes <= 1), but allows the full 224 for
+            ops it judges compute bound. Changing the fusion shape changes a
+            fusion's flops-to-bytes ratio, which flips that classification,
+            which changes the partition count from 224 to 15 -- and 15 is much
+            faster on this box. 224-way partitioning of these kernels is
+            pathological.
+            SO: the cost model is not earning this win by reasoning about
+            memory traffic. It is changing fusion shapes, and the shapes
+            happen to land in a better regime of a DOWNSTREAM heuristic.
+            NOT universal: dynamic_slice_loop_1x2048x768_bf16 (1.538x) has
+            IDENTICAL partitioning on both sides, so its win is something else
+            and is still unexplained.
+            CONSEQUENCES, which the user needs before deciding P5-d:
+              1. The win is real on this machine but likely machine-specific:
+                 the 15 comes from sqrt(224 cores).
+              2. It could evaporate, or inverse, if ParallelTaskAssignment is
+                 ever fixed -- and section 7's NUMA side finding already says
+                 XLA:CPU's parallelism heuristics leave a lot on the table.
+              3. The honest framing is "priority fusion is worth about 5% here,
+                 for reasons partly outside the fusion pass", NOT "the CPU cost
+                 model is working".
 2026-08-16  D26: FULL-SUITE RESULT. 34 benchmarks, 3 reps, flag ON
             (thunk_overhead_ns=30) vs OFF:
                 exec    geomean 1.054x  worst 0.896x (layer_norm)
@@ -975,6 +1057,18 @@ explained before it is accepted.
             0.861x. Details and the caveat about the noise floor: D26.
             Compile-time root cause investigated and found to be code bloat,
             not the D23 rebuild: D27. New knob: D28.
+            Commit 453724ea94.
+2026-08-16  P5 GATE MET. Full-set noise floor measured (D29): p99 = 3.1% at 3
+            reps, so exec 1.054x is a REAL win and compile 0.861x is a REAL
+            regression. max_code_duplication=1 tested on the full suite and
+            REJECTED (D30) -- it trades the whole execution win for 3 points of
+            compile time. Mechanism of the win investigated and it is NOT what
+            the cost model reasons about (D31): fusion shape flips
+            ParallelTaskAssignment between 224-way and 15-way partitioning.
+            Suite green with the flag on; GPU priority_fusion_test still
+            passes. Five tuning rounds produced nothing better than the
+            near-default config, so P5-c has plateaued.
+            P5-d (flip the default?) is a USER DECISION -- Q7.
 
 BASELINE NUMBERS (P0-c, 2026-08-16, unpinned, 7 reps, median)
   Recorded in pf_results/baseline-a and pf_results/baseline-b. Noise floor
@@ -987,8 +1081,9 @@ BASELINE NUMBERS (P0-c, 2026-08-16, unpinned, 7 reps, median)
       mean_axis_1x4096x1024_bf16        0.258/    2.93
       sum_axis_1x4096x1024_bf16         0.244/    2.84
       layer_norm_1x4096x768_bf16        0.141/    4.31
-  full suite:  NOT YET RUN — do this before P4 lands, so there is a full-suite
-               reference to compare the flag-on run against.
+  full suite:  DONE 2026-08-16. Tags full-off / full-off-b (baseline pair, used
+               for the noise floor in section 7) and full-on / full-dup1
+               (candidates). 34 benchmarks, 3 reps each.
 
 ================================================================================
 10. OPEN QUESTIONS
@@ -1016,4 +1111,26 @@ Q6. [ANSWERED 2026-08-16] Barely interacts. CpuMultiOutputFusion
     ~1081). Under priority fusion, duplication is a cost-model outcome rather
     than a constructor flag, so the equivalent is a large duplication penalty
     (or a hard veto) when MOF is enabled. Decide this explicitly in P4.
+Q7. [OPEN - USER DECISION, P5-d] Should xla_cpu_priority_fusion be flipped ON
+    by default? The evidence, all measured:
+      FOR:  execution geomean 1.054x on the full 34-benchmark suite, which
+            beats the measured 3.1% p99 noise floor. Big wins on real
+            workloads: argsort 1.680x, dynamic_slice_loop 1.538x,
+            gemma3_sample_loop 1.298x, jax.b380427514.regular 1.126x.
+            Whole CPU suite green, zero new failures. GPU untouched.
+      AGAINST: compile time geomean 0.861x, worst 0.379x -- jax.b380427514.*
+            goes from 7.7s to 19.3s. The plan's success criterion says "no
+            UNACCEPTABLE compile-time regression"; whether 14% geomean and
+            2.6x worst-case is acceptable is a judgement call, not a
+            measurement.
+      CAVEAT: D31. A large part of the execution win comes from the fusion
+            shape flipping ParallelTaskAssignment's partitioning regime
+            (224 -> 15), not from the cost model pricing memory traffic. It is
+            real on this 224-core box and may not transfer.
+      OPTIONS: (a) flip it on; (b) leave it off and first build the code-size
+            cost term (D27), which is the principled fix for the compile-time
+            side; (c) leave it off pending a second machine to test D31's
+            machine-specificity; (d) land the shared base + GPU refactor
+            (P1/P2, already independently useful and revertable) and keep the
+            CPU pass experimental.
 ================================================================================
