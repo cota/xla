@@ -1,32 +1,19 @@
 ================================================================================
 PROBLEM.txt — Adopt XLA:GPU's PriorityFusion mechanism for XLA:CPU
 ================================================================================
-STATUS:    P5 COMPLETE — PLATEAU REACHED AFTER 7 TUNING ROUNDS.
-           P1-P5 all done. Default remains OFF (user decision, Q7).
-
-           BEST CONFIG (pooled 6 reps each side, full 34-benchmark suite):
-               --xla_backend_extra_options=xla_cpu_priority_fusion=true,\
-                                           xla_cpu_pf_code_size_penalty_ns=1
-               exec    geomean 1.089x   worst 0.969x   (p99 noise 3.1%)
-               compile geomean 0.901x   worst 0.492x   (noise ~4%)
-           CPU suite: 260 pass / 11 fail == the D21 pre-existing baseline,
-           zero new failures. GPU priority_fusion_test passes. R3 never bent:
-           no existing test was modified anywhere in this work.
-
-           *** READ D31 AND D36 BEFORE BUILDING ON THIS. *** The execution win
-           is real but is largely NOT the cost model working: it comes from
-           fusion shape flipping ParallelTaskAssignment between its 224-way and
-           15-way partitioning regimes (D31), and the memory-traffic term that
-           was supposed to be the whole CPU-specific premise has now been shown
-           inert twice, once broken and once fixed (D35, D36).
-
-           NEXT ACTIONS, in value order:
-             1. Test D31 directly: cap the OLD pass's partitions at 15 and see
-                how much of the 1.089x it reproduces. If most, the win belongs
-                in parallel_task_assignment.cc, not here.
-             2. P1+P2 are independently useful and upstreamable today
-                (pure refactor, GPU unchanged, 1412 -> 942 lines).
-             3. Section 11 lists 17 things already tried and rejected.
+STATUS:    P1-P5 COMPLETE (see the progress log). Default remains OFF.
+           NEW WORK QUEUED, user-directed 2026-08-16: P6 then P7.
+           P6 = fix ParallelTaskAssigner's cost model, because D31 showed that
+           is where the measured speedup actually comes from, and it is
+           orthogonal to fusion and benefits every XLA:CPU program.
+           P7 = return to the fusion cost model, which can then PREDICT the
+           partition count a candidate fusion would get (D39a, D44, D45).
+           NEXT ACTION: P6-a. Measure the real speedup curves with the new
+           xla_cpu_max_parallel_tasks knob BEFORE touching any model (D42).
+           Read D41 (five defects), D43 (prediction on record) and D46 (the
+           fusion win is expected to SHRINK after P6) first.
+           In flight when this was written: full-off-cap1 / full-off-cap15,
+           the cap=1 and cap=15 full-suite runs.
 UPDATED:   2026-08-16
 BRANCH:    pf-cpu
 BASE SHA:  75216e7027
@@ -450,6 +437,76 @@ P5-d. When the geomean win is solid and the suite is green, propose flipping the
 GATE: documented geomean speedup, per-benchmark table, compile-time delta,
       green test suite, explanation of the mechanism behind the win.
 
+--------------------------------------------------------------------------------
+P6. FIX INTRA-KERNEL PARALLELISM  (ParallelTaskAssigner's cost model)
+--------------------------------------------------------------------------------
+WHY THIS IS NOW THE HIGHEST-VALUE WORK: D31 showed that most of priority
+fusion's measured execution win is not the fusion cost model reasoning
+correctly -- it is fusion accidentally flipping ParallelTaskAssigner between
+its 224-way and 15-way regimes. That means the real speedup is sitting in
+parallel_task_assignment.cc, available to EVERY XLA:CPU program including ones
+that never fuse, and it is orthogonal to P1-P5. D41 lists five concrete defects
+in DefaultCostModel::GetParallelTaskCount.
+
+TOOL ALREADY BUILT: xla_cpu_max_parallel_tasks (commit a212f58a5c) caps that
+pass and only that pass, so the task count can be varied without resizing the
+thread pool. Verified: default -> 224 partitions, cap 15 -> 15, cap 1 -> the
+pass becomes a no-op.
+
+P6-a. MEASURE THE GROUND TRUTH FIRST (D42). Do not touch the model until the
+      real speedup curves exist. Sweep xla_cpu_max_parallel_tasks over
+      {1,2,4,8,15,32,64,112,224} on the NEAR-SINGLE-KERNEL benchmarks, where a
+      global cap is effectively a per-kernel cap:
+          sum_axis_1x4096x1024_bf16      (memory bound, tiny)
+          mean_axis_1x4096x1024_bf16     (memory bound, tiny)
+          layer_norm_1x4096x768_bf16     (memory bound + transcendental)
+          argsort_axis_1024x512_bf16     (the D31 benchmark, 1.7x swing)
+          topk_logits_k10_1x50000_bf16
+          sort_full_1024x4096_bf16
+          depthwise_conv_3x3_1x256x56x56_bf16  (compute bound)
+      7 benchmarks x 9 points x 3 reps. Keep the raw curves as regression data.
+      Record for each kernel: the knee, and the loss at 224 vs at the knee.
+      SANITY CHECK THE PREMISE WHILE HERE: cap=1 on the full suite says what
+      removing the pass entirely would cost. If cap=1 is not catastrophic the
+      whole pass is worth reconsidering; the prediction (D43) is that it is
+      catastrophic on the memory-bound and narrow-graph benchmarks.
+P6-b. FIT / REPLACE THE MODEL (D41). Target shape, chosen so it shares a
+      roofline with CpuPerformanceModel rather than inventing a second one:
+          T(p) = max(compute_work / p, bytes / bw_eff(p)) + p * dispatch_ns
+          bw_eff(p) = min(p * per_core_bw, aggregate_bw)
+          p* = argmin over p in [1, max_parallelism]
+      Fit per_core_bw, aggregate_bw and dispatch_ns to the P6-a curves. Fix the
+      five D41 defects in the process: machine-balance threshold instead of
+      1.0, transcendentals included in the ratio, explicit dispatch overhead,
+      L2 size from TargetMachineFeatures, sqrt over the configured parallelism.
+      *** FACTOR IT SO BOTH PASSES CALL THE SAME CODE (D44). *** If the fusion
+      pass later reimplements this, the two will drift and P7 is worthless.
+P6-c. VALIDATE on the FULL suite (34 benchmarks) with the OLD fusion pass, so
+      the result is attributable to partitioning alone. Then re-run the
+      P6-a curves to confirm the fitted model picks the measured knees.
+GATE: measured speedup curves committed as data; new model beats the current
+      one on the full suite with the old fusion pass, exceeding the 3.1% p99
+      threshold; the curve-fitting is shown, not asserted.
+
+--------------------------------------------------------------------------------
+P7. RE-VISIT THE FUSION COST MODEL, NOW THAT PARALLELISM IS KNOWN
+--------------------------------------------------------------------------------
+P7-a. Have CpuPerformanceModel call the SAME p*(flops, bytes, ...) function
+      P6 produced, to predict the partition count a CANDIDATE fusion would get.
+      This is sound only because of phase order (D39): ParallelTaskAssigner
+      runs after fusion, and its inputs are exactly the quantities
+      CpuHloCostAnalysis already computes.
+P7-b. *** MAKE `threads` A PER-FUSION OUTPUT, NOT A GLOBAL CONSTANT (D45). ***
+      This is the concrete payoff and it fixes a known defect: today
+      CpuCostModelOptions.threads is 224 for every kernel, so the model prices
+      every fusion as if it gets all 224 threads. Most memory-bound fusions
+      actually run 15-way. The model is therefore over-estimating parallelism
+      by up to ~15x for the majority of kernels -- another reason its
+      predictions do not track reality, alongside D35/D36.
+P7-c. Re-measure the full suite. EXPECT THE FUSION WIN TO SHRINK (D46).
+GATE: fusion decisions are made with the real predicted thread count; full
+      suite re-measured and the new, smaller, honest number recorded.
+
 ================================================================================
 6. DESIGN NOTES
 ================================================================================
@@ -672,6 +729,46 @@ explained before it is accepted.
             the P2 gate, when the GPU subclass is real and the count is known
             to be final rather than predicted. If P2 needs even one hook that
             mutates queue state, fall back to D8 option (a).
+2026-08-16  D43 (prediction, on record before the data lands): capping
+            ParallelTaskAssigner at 1 -- i.e. removing it -- will be badly
+            worse, not neutral. Reasoning, so it can be judged against the
+            measurement: the pass SKIPS the ops with internal threading (kDot,
+            Eigen kConv, kFft, kCustomCall) and COVERS elementwise and loop
+            fusions, i.e. exactly what fusion emits. Inter-thunk parallelism
+            cannot substitute, because it needs graph WIDTH while intra-thunk
+            needs graph SIZE: a narrow deep chain (a decode step, e.g.
+            gemma3_1b_flax_sample_loop) has no width at all, so every
+            elementwise kernel in it would run single-threaded at one core's
+            memory bandwidth. And the two are in TENSION -- better fusion means
+            fewer, larger thunks, hence LESS inter-thunk width, hence more
+            reliance on intra-thunk, not less.
+2026-08-16  D44 (design constraint for P6/P7): the parallel-task-count function
+            must live in ONE place that both ParallelTaskAssigner and
+            CpuPerformanceModel call. Two copies will drift, and P7's whole
+            value is that fusion predicts what the partitioner will actually
+            do. This is also why P6-b's target shape reuses the roofline
+            CpuPerformanceModel already has instead of inventing a second one.
+2026-08-16  D45: A DEFECT P7 WOULD FIX, worth stating separately because it is
+            independent of whether P6 succeeds. CpuCostModelOptions.threads is
+            a single global value (224 here, from intra_op_parallelism_threads
+            -- see D35) applied to EVERY kernel the fusion model prices. But
+            ParallelTaskAssigner gives most memory-bound kernels 15 tasks, not
+            224. So the fusion cost model currently over-estimates available
+            parallelism by up to ~15x for the majority of kernels, which makes
+            its compute term ~15x too optimistic. This is a third independent
+            reason the model's predictions do not track measured time,
+            alongside the dead cache-tier term (D35) and the partitioning
+            confound (D31).
+2026-08-16  D46 (expectation management for P7, on record now): IF P6 SUCCEEDS,
+            THE MEASURED FUSION WIN SHOULD SHRINK. D31 says much of the current
+            1.089x is fusion accidentally landing in the good partitioning
+            regime. If P6 makes the partitioner choose well regardless of
+            fusion shape, the BASELINE gets faster and that accidental
+            advantage disappears. That is a good outcome for XLA -- the
+            speedup becomes available to every program, including ones that
+            never fuse -- but it means this project's headline number will go
+            DOWN, and the post-P6 number is the honest one. Do not treat that
+            drop as a regression in P1-P5.
 2026-08-16  D41: HOW TO IMPROVE ParallelTaskAssigner's COST MODEL.
             Reading DefaultCostModel::GetParallelTaskCount
             (parallel_task_assignment.cc:80-119), five defects, in impact
