@@ -672,6 +672,81 @@ explained before it is accepted.
             the P2 gate, when the GPU subclass is real and the count is known
             to be final rather than predicted. If P2 needs even one hook that
             mutates queue state, fall back to D8 option (a).
+2026-08-16  D39: SHOULD THE COST MODEL MODEL PARALLELISM? Different answers
+            for the two mechanisms of D37. The distinction is decided by phase
+            order and determinism, not by taste.
+            PHASE ORDER (cpu_compiler.cc), verified:
+                line 1085/1089  fusion (priority or instruction)
+                line 1149       ParallelTaskAssigner
+                line 1843/2465  BufferAssigner
+            (a) INTRA-THUNK -- YES, THIS IS MODELLABLE, and it is the one that
+                actually drives our results (D31).
+                ParallelTaskAssigner runs AFTER fusion, and
+                DefaultCostModel::GetParallelTaskCount (parallel_task_assignment
+                .cc:80-119) depends on EXACTLY TWO THINGS a fusion-time model
+                already has: cost_analysis_->flop_count(instr) and
+                cost_analysis_->bytes_accessed(instr), plus the constant
+                max_parallelism_. No OS scheduler, no runtime state, fully
+                deterministic. CpuHloCostAnalysis computes both quantities for
+                the candidate fusion already, so predicting the partition count
+                of a hypothetical fusion is ~20 lines mirroring that function.
+                That would convert D31's ACCIDENTAL win into a deliberate one,
+                and would let the model seek the good partitioning regime
+                rather than stumble into it.
+                *** BUT: DO NOT DO THIS YET. *** 224-way partitioning of those
+                kernels is very likely just a bug -- ceil(sqrt(cores)) for I/O
+                bound and full core count otherwise is a 2016-era heuristic
+                with a TODO(b/29630486) still on it. Teaching the fusion cost
+                model to game a downstream pathology encodes that pathology in
+                a second place and makes both harder to fix. Settle first
+                whether the partitioning is wrong (cap the OLD pass at 15 and
+                measure). If it is wrong, fix it there. If it is inherent, then
+                model it.
+            (b) INTER-THUNK -- NO. Three reasons, in decreasing order of how
+                decisive they are:
+                1. PHASE ORDERING MAKES IT IMPOSSIBLE, not merely hard. The
+                   ExecutionGraph is built from Thunk::buffer_uses(), i.e. from
+                   BufferAllocation::Slices, i.e. from buffer assignment --
+                   which runs ~700 lines of pipeline AFTER fusion. At fusion
+                   time the execution graph does not exist and cannot be
+                   derived: buffer reuse ADDS conflict edges that HLO dataflow
+                   does not have. Commit 2a5fadc is precisely a story about
+                   those false edges limiting parallelism.
+                2. The OS scheduler and the thread pool make it nondeterministic
+                   and machine-specific (the user's objection, and correct).
+                3. AND THE FIRST-ORDER EFFECT IS PROBABLY BENIGN ANYWAY, which
+                   is the argument for not bothering. Priority fusion fuses a
+                   producer into its CONSUMERS. Those are data-dependent, so
+                   they could never have run concurrently to begin with --
+                   fusing them removes no available concurrency. If anything it
+                   helps: a producer feeding n consumers was a serial
+                   bottleneck node, and after fusion its work is replicated
+                   into n tasks that already run concurrently. What fusion does
+                   change is buffer footprints, hence conflict edges -- which
+                   is exactly the part that needs buffer assignment to know.
+            SUMMARY: model (a) eventually, after deciding whether the thing
+            being modelled is a bug. Never model (b); measure around it
+            instead, via the channels in D40.
+2026-08-16  D40: THE THREE MEASUREMENT CHANNELS (making "report both channels"
+            precise -- it was two, and two is not enough given D37).
+            Measured time = f(fusion, intra-thunk partitioning, inter-thunk
+            scheduling). To attribute, vary them one at a time:
+              CH-A  DEFAULT: both parallelisms on.
+                    THE RANKING METRIC. What users get. Every accept/reject
+                    decision is made on this channel.
+              CH-B  INTER-THUNK OFF (force ExecuteSequential), intra-thunk on.
+                    Isolates fusion + partitioning from runtime scheduling.
+              CH-C  BOTH OFF: sequential thunks AND partition count pinned.
+                    THE MODEL-VALIDATION CHANNEL, and the most valuable of the
+                    three for diagnosing the cost model. CpuPerformanceModel is
+                    a roofline over one kernel at a time; it has no
+                    representation of inter-thunk concurrency at all. CH-C is
+                    the only regime where its assumptions actually hold. If the
+                    model cannot predict CH-C it cannot predict anything, and
+                    that is a much sharper test than anything run so far.
+            NONE OF B OR C IS A TUNING TARGET (D37): with parallelism off,
+            fusing more is nearly unconditionally good, so their optima are
+            biased toward over-fusion relative to the shipped config.
 2026-08-16  D38: BEAM SEARCH IN PriorityFusionBase -- feasibility (answering
             Q9; no work started, user has deferred it).
             WHAT BLOCKS LITERAL BEAM SEARCH:
@@ -1460,6 +1535,13 @@ Q8. [OPEN, user raised 2026-08-16] Should we add debug flags to disable the two
     USE THEM AS A SECOND REPORTING CHANNEL, NOT AS THE TUNING TARGET (D37).
     Cheapest single experiment that would settle D31: cap the OLD pass's
     partitions at 15 and measure how much of the 1.089x that alone reproduces.
+Q10. [OPEN, user raised 2026-08-16] Should the cost model capture how
+    parallelism is exploited? ANSWERED in D39: yes for intra-thunk (it is a
+    deterministic function of flops/bytes that the model already computes) but
+    only after deciding whether the partitioning heuristic being modelled is
+    itself a bug; no for inter-thunk (it depends on buffer assignment, which
+    runs long after fusion, so it is a phase-ordering impossibility rather than
+    just a hard modelling problem).
 Q9. [OPEN, user raised 2026-08-16] Is beam search over fusion decisions
     feasible in PriorityFusionBase, to escape the greedy local maxima?
     ASSESSMENT: not as literal beam search over the whole decision sequence,
