@@ -672,6 +672,106 @@ explained before it is accepted.
             the P2 gate, when the GPU subclass is real and the count is known
             to be final rather than predicted. If P2 needs even one hook that
             mutates queue state, fall back to D8 option (a).
+2026-08-16  D38: BEAM SEARCH IN PriorityFusionBase -- feasibility (answering
+            Q9; no work started, user has deferred it).
+            WHAT BLOCKS LITERAL BEAM SEARCH:
+              1. State is the whole computation. PriorityFusionBase::Fuse()
+                 mutates HLO in place (CreateFusion / ReplaceInstruction /
+                 MergeFusionInstruction). K beam entries means K clones of the
+                 computation AND of everything keyed on it: HloCostAnalysis,
+                 HloDfsReachability, the CanFuse cache, the performance-model
+                 cache, and on GPU the fusion-analysis and dedup caches.
+                 jax.b380427514.regular has ~88k instructions unfused; the
+                 clone cost alone is prohibitive, and compile time is already
+                 the weak axis of this project.
+              2. The cost model only produces DELTAS (time_unfused -
+                 time_fused) per candidate. Ranking whole states needs a
+                 consistent TOTAL cost. Deltas only telescope into a total if
+                 decisions are independent, which is precisely what beam search
+                 exists to exploit the failure of.
+              3. Branching factor is thousands of fusible producers per
+                 computation.
+            WHAT IS FEASIBLE WITHOUT CLONING, in increasing cost:
+              A. BOUNDED LOOKAHEAD. GPU already has the needed primitive:
+                 HloFusionAdaptor::ForProducerConsumer(producer, consumer)
+                 costs a HYPOTHETICAL fusion without materialising it. So for
+                 the top-N queue entries you can ask "if I take this, what
+                 happens to the priority of its neighbours?" and prefer the
+                 candidate with the better 2-step total. This directly targets
+                 the stated failure mode -- a fusion precluding a better later
+                 one -- at O(N * degree) extra model calls and no cloning.
+              B. LOCAL RE-OPTIMISATION AFTER THE GREEDY PASS. For each produced
+                 fusion, try splitting it and re-cost; keep the split if the
+                 total improves. Bounded, and defusing is easier than cloning.
+              C. NEIGHBOURHOOD BEAM SEARCH. Restrict search to a connected
+                 subgraph of <= N instructions where cloning IS cheap. Most
+                 local maxima are local.
+            *** THE REAL PREREQUISITE, AND IT IS NOT A SEARCH PROBLEM: ***
+            Better search optimises the cost model's objective HARDER. This
+            project has direct evidence that on CPU the objective does not
+            track measured time -- D31 (the win is downstream partitioning) and
+            D36 (the memory term is inert, verified broken AND fixed). If the
+            objective is uncorrelated, better search finds better answers to
+            the wrong question and can make end-to-end results WORSE while
+            reporting improved modelled cost.
+            SO, CHEAP EXPERIMENT TO RUN FIRST, on either backend: take the
+            greedy result, perturb it (randomly accept/reject the k-th
+            decision), and measure whether modelled total cost predicts
+            measured runtime across the perturbations. If the rank correlation
+            is weak, invest in the objective before the search. This is far
+            cheaper than implementing beam search and it decides whether beam
+            search can pay at all.
+            GPU is the more promising backend for this: more mature model, and
+            a runtime whose cost is far more predictable than CPU's
+            OS-scheduled thread pool.
+2026-08-16  D37: THERE ARE TWO INDEPENDENT PARALLELISM CONFOUNDS, not one,
+            and they need different controls. Worth separating carefully
+            because they are easy to conflate.
+              (a) INTRA-THUNK: ParallelTaskAssigner splits ONE kernel across
+                  threads and writes outer_dimension_partitions into the
+                  fusion's backend config; the kernel emitters consume it
+                  (fusion_emitter.cc:133). Decided at COMPILE time by a pass.
+                  *** THIS IS WHAT D31 MEASURED. *** 224 -> 15 partitions.
+              (b) INTER-THUNK: ExecutionGraph (xla/runtime/execution_graph.h)
+                  is built at RUN time from buffer/resource conflicts, ignoring
+                  the HLO schedule, and ThunkExecutor runs independent thunks
+                  concurrently on the thread pool. Fusion changes the thunk
+                  count and their buffer footprints, so it reshapes this graph
+                  too. Historical evidence that this is a first-order effect:
+                  commit 2a5fadc changed buffer assignment to avoid overlapping
+                  buffers that could be simultaneously live in ANY topological
+                  order, purely to unlock more of this parallelism (reverted
+                  for OOM, not re-landed; the buffer-order part did re-land).
+            CONTROLS AVAILABLE TODAY:
+              (b) can be disabled safely by forcing ThunkExecutor's sequential
+                  path: execute_sequential_num_thunks_threshold (default 8,
+                  thunk_executor.h:67) is a ThunkExecutor::Options field
+                  defaulted in cpu_executable.cc:101 and NOT plumbed to a debug
+                  flag. Setting it to INT64_MAX takes ExecuteSequential(),
+                  which is a normal supported path -- NOT the same as
+                  -DXLA_CPU_USE_BLOCKING_THUNK_EXECUTOR, which the header marks
+                  UNSAFE and deadlock-prone. One-line change to make it a flag.
+              (a) is harder: ParallelTaskAssigner's max_parallelism comes from
+                  intra_op_parallelism_threads (cpu_compiler.cc:1022), which
+                  ALSO sizes the actual thread pool, so lowering it moves the
+                  operating point instead of isolating the variable. Capping
+                  max_parallelism independently needs a small patch.
+            RECOMMENDATION: sequential execution is an ATTRIBUTION CHANNEL, not
+            a tuning target. Precedent is already in section 7: --pin was
+            tested and rejected as a primary metric because it "substantially
+            CHANGES the operating point, so pinned numbers are not comparable
+            to unpinned ones and are not what users get by default". Exactly
+            the same objection applies here, plus a sharper one: with
+            inter-thunk parallelism off, fusing more is almost unconditionally
+            good (fewer thunks, no lost concurrency), so the sequential-mode
+            optimum is BIASED TOWARD OVER-FUSION relative to the configuration
+            users actually run. Tuning against it would pick constants that are
+            wrong for the shipped config.
+            So: report both channels. A fusion change that wins in both is a
+            real fusion win. One that wins only with parallelism on is a
+            scheduling artifact and should be labelled as such -- which is
+            exactly what D31 is.
+            NOTE: disabling (b) does NOT neutralise D31, because D31 is (a).
 2026-08-16  D36: THE CACHE-TIER FIX (D35) DOES NOT HELP, AND dram_bw IS
             GENUINELY FLAT. Both measured on the full suite, 3 reps.
               (a) Tier fix A/B, penalty=1 on both sides, nothing else changed:
@@ -1349,6 +1449,21 @@ Q7. [OPEN - USER DECISION, P5-d] Should xla_cpu_priority_fusion be flipped ON
             machine-specificity; (d) land the shared base + GPU refactor
             (P1/P2, already independently useful and revertable) and keep the
             CPU pass experimental.
+      ANSWERED 2026-08-16 (user): option (b). Done -- see D32/D33.
+Q8. [OPEN, user raised 2026-08-16] Should we add debug flags to disable the two
+    parallelism mechanisms (D37) so fusion changes can be attributed?
+    Proposal: yes for (b) inter-thunk -- it is a one-line plumb of
+    execute_sequential_num_thunks_threshold to a debug option, and it uses the
+    supported ExecuteSequential path. Probably yes for (a) intra-thunk as a
+    separate cap on ParallelTaskAssigner's max_parallelism, decoupled from
+    intra_op_parallelism_threads so it does not resize the thread pool.
+    USE THEM AS A SECOND REPORTING CHANNEL, NOT AS THE TUNING TARGET (D37).
+    Cheapest single experiment that would settle D31: cap the OLD pass's
+    partitions at 15 and measure how much of the 1.089x that alone reproduces.
+Q9. [OPEN, user raised 2026-08-16] Is beam search over fusion decisions
+    feasible in PriorityFusionBase, to escape the greedy local maxima?
+    ASSESSMENT: not as literal beam search over the whole decision sequence,
+    but a useful subset is feasible. See D38.
 ================================================================================
 
 ================================================================================
