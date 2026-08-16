@@ -54,6 +54,8 @@ struct CpuCostModelOptions {
       "xla_cpu_pf_thunk_overhead_ns";
   static constexpr absl::string_view kVectorPenaltyKey =
       "xla_cpu_pf_vector_penalty";
+  static constexpr absl::string_view kMaxCodeDuplicationKey =
+      "xla_cpu_pf_max_code_duplication";
 
   // How many threads an op is expected to run across. Fusion changes the size
   // of the parallelisable unit, so this scales the compute and cache terms.
@@ -92,6 +94,15 @@ struct CpuCostModelOptions {
   // concatenate). Fusing such an op into a loop can turn a vectorised loop
   // into a scalar one.
   double vectorization_penalty = 2.0;
+
+  // How many times one producer instruction may be emitted inside a single
+  // fusion before the fusion is refused. This is a code-size / compile-time
+  // limit, not a runtime one, and it is the only knob that acts directly on
+  // duplication -- the roofline hides duplicated compute whenever the fused
+  // consumer is memory bound, so max(compute, memory) cannot express it.
+  // The default matches FusionNodeIndexingEvaluation's own built-in limit, so
+  // leaving it alone changes nothing; only smaller values bite.
+  int64_t max_code_duplication = 15;
 
   // Reads the defaults, then applies any overrides found in
   // config.debug_options().xla_backend_extra_options(). Unparseable values are

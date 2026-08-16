@@ -258,6 +258,7 @@ class CpuPriorityFusionQueue : public PriorityFusionQueueBase {
       : PriorityFusionQueueBase(computation, cost_analysis.get(), thread_pool,
                                 /*logger=*/nullptr),
         cost_analysis_(std::move(cost_analysis)),
+        cost_model_options_(cost_model_options),
         performance_model_(cost_model_options),
         alias_info_(alias_info),
         may_duplicate_(may_duplicate),
@@ -388,18 +389,22 @@ class CpuPriorityFusionQueue : public PriorityFusionQueueBase {
     // inefficiencies in the fusion emitter.
     // TODO(b/119692968): Remove once the emitter handles arbitrary fusions.
     if (may_duplicate_ && consumer->opcode() == HloOpcode::kFusion) {
-      // Built fresh every time rather than cached per fusion.
-      // CpuInstructionFusion can cache it because it owns FuseInstruction() and
-      // keeps the evaluation in sync there (RemoveFusionOperand +
-      // UpdateEvaluationCache) on every single fuse. Here the HLO surgery
-      // happens in PriorityFusionBase::Fuse(), so a cached evaluation goes
-      // stale the moment a fusion absorbs anything, and asking a stale one
-      // about an operand it has never seen throws out of
-      // indexing_users_.at(producer). Rebuilding is O(fusion size) on a path
-      // that is already memoised by CanFuseCached().
       FusionNodeIndexingEvaluation evaluation(consumer);
       if (evaluation.CodeDuplicationTooHigh(producer)) {
         return FusionDecision::Forbid("Code duplication too high");
+      }
+      // A tunable limit on top of the built-in one. This is the only lever
+      // that acts directly on duplication: the roofline hides duplicated
+      // compute whenever the fused consumer is memory bound, so
+      // max(compute, memory) cannot express it, and P5-b measured that the
+      // benchmarks which gained instructions through duplication are exactly
+      // the ones that lost time. Broadcasts are exempt for the same reason the
+      // built-in check exempts them -- materializing a broadcast is worse.
+      if (producer->opcode() != HloOpcode::kBroadcast &&
+          evaluation.EvaluateEmittedInstructions(producer) >
+              cost_model_options_.max_code_duplication) {
+        return FusionDecision::Forbid(
+            "Code duplication above the tuned CPU limit");
       }
     }
 
@@ -445,6 +450,7 @@ class CpuPriorityFusionQueue : public PriorityFusionQueueBase {
 
  private:
   std::unique_ptr<CpuHloCostAnalysis> cost_analysis_;
+  CpuCostModelOptions cost_model_options_;
   CpuPerformanceModel performance_model_;
   const AliasInfo* alias_info_;
   bool may_duplicate_;

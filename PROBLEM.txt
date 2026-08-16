@@ -1,15 +1,16 @@
 ================================================================================
 PROBLEM.txt — Adopt XLA:GPU's PriorityFusion mechanism for XLA:CPU
 ================================================================================
-STATUS:    P5-b DONE, P5-c round 1-3 DONE. RESULT SO FAR: THE PASS IS
-           NEUTRAL, NOT A WIN. Best confirmed config (thunk_overhead_ns=30) is
-           1.000x exec geomean at 7 reps vs CpuInstructionFusion, and ~4%
-           slower to compile. Four constants swept; only thunk_overhead_ns has
-           any leverage, and only in the badly-wrong direction (D24, D25).
-           NEXT ACTION: full-suite (37 benchmark) run, flag ON vs OFF. It is
-           owed anyway (section 9), it gives a much larger geomean sample than
-           the 5-benchmark fast set, and it is the last cheap place a real win
-           could be hiding before concluding P5.
+STATUS:    FULL-SUITE RESULT IS A REAL WIN ON EXECUTION AND A REAL
+           REGRESSION ON COMPILE TIME (D26). 34 benchmarks, 3 reps:
+               exec    geomean 1.054x  worst 0.896x
+               compile geomean 0.861x  worst 0.379x
+           The 5-benchmark fast set said 1.000x and was simply the wrong
+           sample -- it contains none of the big winners (D26).
+           OWED BEFORE CLAIMING 1.054x: a same-vs-same noise floor for the
+           FULL set. The 1.7%/2.6% thresholds in section 7 are fast-set only.
+           NEXT ACTION: (1) full-off-b for the full-set noise floor;
+           (2) decide what to do about compile time (D27).
 UPDATED:   2026-08-16
 BRANCH:    pf-cpu
 BASE SHA:  75216e7027
@@ -640,6 +641,64 @@ explained before it is accepted.
             the P2 gate, when the GPU subclass is real and the count is known
             to be final rather than predicted. If P2 needs even one hook that
             mutates queue state, fall back to D8 option (a).
+2026-08-16  D26: FULL-SUITE RESULT. 34 benchmarks, 3 reps, flag ON
+            (thunk_overhead_ns=30) vs OFF:
+                exec    geomean 1.054x  worst 0.896x (layer_norm)
+                compile geomean 0.861x  worst 0.379x
+            Biggest exec wins, with within-tag spreads so they can be judged:
+                argsort_axis_1024x512_bf16        1.680x  (spr 2.6% / 10.4%)
+                dynamic_slice_loop_1x2048x768     1.538x  (spr 3.5% / 21.1%)
+                gemma3_1b_flax_sample_loop        1.298x  (spr 26.2% / 31.5%)
+                gemma3_1b_flax_call               1.215x  (spr 17.1% / 55.2%)
+                jax.b380427514.dynamic            1.200x  (spr 36.9% / 3.7%)
+                jax.b380427514.regular            1.126x  (spr 13.1% / 11.1%)
+                in_place_dynamic_update_slice     1.065x  (spr 2.5% /  1.0%)
+            The two with LOW spread on both sides -- argsort_axis and
+            in_place_dynamic_update_slice -- are the ones to trust most.
+            *** THE FAST SET WAS THE WRONG SAMPLE. *** It reported 1.000x at
+            7 reps for the same configs. It contains NONE of the big winners,
+            and gemma3_1b_flax_call alone measured 0.995x there vs 1.215x here
+            (with 55% within-tag spread here, so that one is not reliable
+            either). This is exactly the risk section 7 flagged when the set
+            was cut to 5 and told us to pick replacements from full-suite data.
+            CAVEAT, NOT YET DISCHARGED: the 1.7% / 2.6% thresholds in section 7
+            were bootstrapped on the FAST set. A same-vs-same full-suite pair
+            is needed before 1.054x is a claim rather than an observation.
+2026-08-16  D27: THE COMPILE-TIME REGRESSION IS CODE BLOAT, and it is NOT the
+            D23 evaluation rebuild. Hypothesis and measurement, in that order:
+              - Hypothesised the D23 fix (rebuilding FusionNodeIndexingEvaluation
+                on every CanFuse) was the cause, and wrote a cache for it. The
+                cache was WRONG -- stamping entries with
+                (unique_id, fused_instruction_count, operand_count) is not
+                enough to detect staleness, and the D23 regression test caught
+                it immediately with the same .at() crash. Reverted.
+              - Then MEASURED instead: with the duplication check compiled out
+                entirely, jax.b380427514.regular still took 23.4s vs 7.5s off.
+                So the evaluation rebuild is not the cause. Hypothesis dead.
+              - The actual cause, on that benchmark:
+                    flag off : 88,697 instructions, 4939 fusion kernels, 7.5s
+                    flag on  : 191,699 instructions, 4818 fusion kernels, 20.0s
+                2.16x the instructions for 2.5% fewer kernels. That is
+                duplication with almost no consolidation, and the compile time
+                tracks the instruction count almost exactly.
+              - max_code_duplication (new knob, D28) tightens it but does not
+                fix it: dup=1 gives 140,850 instructions and 15.7s. Still 1.6x
+                the baseline instruction count. The residue is CROSS-consumer
+                duplication -- one producer fused into many separate consumer
+                fusions -- which a per-fusion limit cannot see.
+            OPEN: the cost model has no code-size term at all. The plan
+            anticipated this ("Code bloat -> compile time and I-cache ...
+            consider a soft cost term too", P3). That is the principled fix and
+            it is a real piece of work, not a constant tweak.
+2026-08-16  D28: added max_code_duplication (xla_cpu_pf_max_code_duplication,
+            default 15). Layered on top of FusionNodeIndexingEvaluation's own
+            built-in limit of 15, so the default changes nothing and only
+            smaller values bite; broadcasts stay exempt for the same reason the
+            built-in check exempts them (materializing a broadcast is worse).
+            Motivation: it is the only knob that acts directly on duplication,
+            because the roofline hides duplicated compute whenever the fused
+            consumer is memory bound -- max(compute, memory) simply cannot
+            express it, which is why the four constants in D25 were all flat.
 2026-08-16  D24: P5-b RESULT. Flag ON vs OFF, fast set, 7 reps each
             (threshold 1.7% geomean, per section 7):
                 exec    geomean 0.992x  worst 0.957x
@@ -910,6 +969,12 @@ explained before it is accepted.
             dram80/vp1/vp8 are 3-rep sweep points. Findings: D24, D25.
             Bottom line: neutral on execution, ~4% worse on compile. No win to
             commit yet.
+            Commit 4ba835b884.
+2026-08-16  FULL-SUITE RUN (finally; owed since P0-c). Tags full-off / full-on,
+            34 benchmarks, 3 reps each. exec geomean 1.054x, compile geomean
+            0.861x. Details and the caveat about the noise floor: D26.
+            Compile-time root cause investigated and found to be code bloat,
+            not the D23 rebuild: D27. New knob: D28.
 
 BASELINE NUMBERS (P0-c, 2026-08-16, unpinned, 7 reps, median)
   Recorded in pf_results/baseline-a and pf_results/baseline-b. Noise floor

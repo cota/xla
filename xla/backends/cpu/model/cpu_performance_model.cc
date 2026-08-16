@@ -79,6 +79,8 @@ CpuCostModelOptions ApplyOverrides(
                &options.thunk_overhead_ns);
   SetIfPresent(lookup, CpuCostModelOptions::kVectorPenaltyKey,
                &options.vectorization_penalty);
+  SetIfPresent(lookup, CpuCostModelOptions::kMaxCodeDuplicationKey,
+               &options.max_code_duplication);
 
   // Clamp the values a benchmark sweep could otherwise use to divide by zero.
   options.threads = std::max<int64_t>(options.threads, 1);
@@ -89,6 +91,7 @@ CpuCostModelOptions ApplyOverrides(
   options.l2_bw_per_thread = std::max(options.l2_bw_per_thread, 1e-6);
   options.llc_bw = std::max(options.llc_bw, 1e-6);
   options.dram_bw = std::max(options.dram_bw, 1e-6);
+  options.max_code_duplication = std::max<int64_t>(options.max_code_duplication, 1);
   return options;
 }
 
@@ -158,10 +161,11 @@ std::string CpuCostModelOptions::ToString() const {
       "CpuCostModelOptions{threads=%d, flops_per_ns_per_thread=%g, "
       "transcendentals_per_ns_per_thread=%g, l2_bytes_per_thread=%d, "
       "llc_bytes=%d, l2_bw_per_thread=%g, llc_bw=%g, dram_bw=%g, "
-      "thunk_overhead_ns=%g, vectorization_penalty=%g}",
+      "thunk_overhead_ns=%g, vectorization_penalty=%g, "
+      "max_code_duplication=%d}",
       threads, flops_per_ns_per_thread, transcendentals_per_ns_per_thread,
       l2_bytes_per_thread, llc_bytes, l2_bw_per_thread, llc_bw, dram_bw,
-      thunk_overhead_ns, vectorization_penalty);
+      thunk_overhead_ns, vectorization_penalty, max_code_duplication);
 }
 
 bool DefeatsVectorization(const HloInstruction& instr) {
