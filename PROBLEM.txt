@@ -10,9 +10,8 @@ STATUS:    P5 GATE MET; PLATEAU REACHED. Full suite, 34 benchmarks, 3 reps:
            ParallelTaskAssignment between its 224-way and 15-way partitioning
            regimes. That makes the win real but fragile and machine-specific.
            Five tuning rounds; nothing beat the near-default config (D25, D29).
-           NEXT ACTION: P5-d is a USER DECISION -- see section 10, Q7. Do not
-           flip the default without it. If more engineering is wanted, D27's
-           code-size cost term is the principled next piece of work.
+           Q7 ANSWERED (user, 2026-08-16): keep the default OFF and build the
+           code-size cost term. Done -- D32. Now sweeping it on the full suite.
 UPDATED:   2026-08-16
 BRANCH:    pf-cpu
 BASE SHA:  75216e7027
@@ -655,7 +654,33 @@ explained before it is accepted.
             the P2 gate, when the GPU subclass is real and the count is known
             to be final rather than predicted. If P2 needs even one hook that
             mutates queue state, fall back to D8 option (a).
-2026-08-16  D29: FULL-SET NOISE FLOOR, measured at last (full-off vs
+2026-08-16  D32 (implements the Q7 decision): added code_size_penalty_ns
+            (xla_cpu_pf_code_size_penalty_ns), an equivalent-runtime cost
+            charged per instruction a fusion DUPLICATES:
+                duplicated = emitted_size(producer) *
+                             (producer_survives ? n_consumers
+                                                : n_consumers - 1)
+            where emitted_size is fused_instruction_count() for a fusion
+            producer and 1 otherwise.
+            It is a regularizer, not a physical time -- it converts code size
+            into the units of the benefit so the two can be traded off. It is
+            the only term that can see CROSS-consumer duplication, which is
+            where the growth actually is (D27) and which neither the roofline
+            (D25) nor max_code_duplication (D30) can express.
+            DEFAULTS TO 0.0, so the default reproduces the measured 1.054x /
+            0.861x exactly and only an explicit value changes anything.
+            Single-benchmark scan on jax.b380427514.regular, the worst compile
+            case (baseline off = 88,697 instrs / 7.53s):
+                penalty      instrs    compile   kernels
+                      0     191,699     19.69s      4818
+                      1      71,243     10.96s      5160
+                      3      67,707     10.89s      5866
+                     10      66,133      9.38s      6301
+                    100      65,150      9.52s      7280
+                 100000      65,082      9.63s      7270
+            It bites immediately and saturates by ~100. Note kernels go UP as
+            instructions come down: the term is buying compile time by fusing
+            less, so the open question is what it costs on execution., measured at last (full-off vs
             full-off-b, same config both sides, ./pf_noise.py bootstrap):
                 reps/tag   p50 dev   p90 dev   p99 dev  => threshold
                     1        1.29%     3.07%     4.65%     4.6%

@@ -56,6 +56,8 @@ struct CpuCostModelOptions {
       "xla_cpu_pf_vector_penalty";
   static constexpr absl::string_view kMaxCodeDuplicationKey =
       "xla_cpu_pf_max_code_duplication";
+  static constexpr absl::string_view kCodeSizePenaltyKey =
+      "xla_cpu_pf_code_size_penalty_ns";
 
   // How many threads an op is expected to run across. Fusion changes the size
   // of the parallelisable unit, so this scales the compute and cache terms.
@@ -103,6 +105,25 @@ struct CpuCostModelOptions {
   // The default matches FusionNodeIndexingEvaluation's own built-in limit, so
   // leaving it alone changes nothing; only smaller values bite.
   int64_t max_code_duplication = 15;
+
+  // Equivalent runtime cost, in nanoseconds, charged per instruction that a
+  // fusion DUPLICATES. Fusing a producer into N consumers emits the producer's
+  // body N times instead of once, and the measured consequence is compile
+  // time: on the worst benchmark the pass produced 2.16x the instructions for
+  // 2.5% fewer kernels, and compile time tracked the instruction count almost
+  // exactly.
+  //
+  // Nothing else in the model can express this. The roofline hides duplicated
+  // compute whenever the fused consumer is memory bound, and a per-fusion
+  // emission limit (max_code_duplication) only sees duplication WITHIN one
+  // fusion, not the same producer copied into many separate ones -- which is
+  // where most of the growth actually comes from.
+  //
+  // This is a regularizer, not a physical time: it converts code size into the
+  // same units as the benefit so the two can be traded off. DEFAULTS TO ZERO,
+  // so leaving it alone reproduces the measured behaviour exactly; raising it
+  // buys compile time back at the cost of execution time.
+  double code_size_penalty_ns = 0.0;
 
   // Reads the defaults, then applies any overrides found in
   // config.debug_options().xla_backend_extra_options(). Unparseable values are

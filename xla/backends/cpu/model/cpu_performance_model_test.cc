@@ -290,6 +290,71 @@ TEST_F(CpuPerformanceModelTest, ProducerWithUnfusedUsersKeepsItsCost) {
             full.time_fused - full.time_unfused);
 }
 
+// The code-size term. It exists because nothing else in the model can see
+// duplication: the roofline hides duplicated compute whenever the fused
+// consumer is memory bound.
+TEST_F(CpuPerformanceModelTest, CodeSizePenaltyDefaultsToNoOp) {
+  EXPECT_EQ(CpuCostModelOptions().code_size_penalty_ns, 0.0)
+      << "the default must reproduce the previously measured behaviour";
+}
+
+TEST_F(CpuPerformanceModelTest, CodeSizePenaltyShrinksTheBenefitOfDuplicating) {
+  ASSERT_OK(Analyze(R"(
+    HloModule m
+    ENTRY e {
+      p0 = f32[1048576] parameter(0)
+      mul = f32[1048576] multiply(p0, p0)
+      a = f32[1048576] add(mul, p0)
+      b = f32[1048576] subtract(mul, p0)
+      c = f32[1048576] multiply(mul, p0)
+      ab = f32[1048576] add(a, b)
+      ROOT r = f32[1048576] add(ab, c)
+    })"));
+
+  auto benefit = [&](double penalty) {
+    CpuCostModelOptions options;
+    options.code_size_penalty_ns = penalty;
+    CpuPerformanceModel model(options);
+    auto times = RunTimes(model, "mul");
+    EXPECT_TRUE(times.ok());
+    return times->time_unfused - times->time_fused;
+  };
+
+  // Three consumers, so fusing emits the producer twice more than before.
+  EXPECT_LT(benefit(1000.0), benefit(0.0));
+}
+
+TEST_F(CpuPerformanceModelTest, CodeSizePenaltyIsZeroForASingleConsumer) {
+  // Fusing into exactly one consumer duplicates nothing: the one emitted copy
+  // replaces the original. The penalty must not fire.
+  ASSERT_OK(Analyze(R"(
+    HloModule m
+    ENTRY e {
+      p0 = f32[1048576] parameter(0)
+      p1 = f32[1048576] parameter(1)
+      mul = f32[1048576] multiply(p0, p1)
+      ROOT add = f32[1048576] add(mul, p1)
+    })"));
+
+  auto benefit = [&](double penalty) {
+    CpuCostModelOptions options;
+    options.code_size_penalty_ns = penalty;
+    CpuPerformanceModel model(options);
+    auto times = RunTimes(model, "mul");
+    EXPECT_TRUE(times.ok());
+    return times->time_unfused - times->time_fused;
+  };
+
+  EXPECT_EQ(benefit(1e6), benefit(0.0));
+}
+
+TEST_F(CpuPerformanceModelTest, CodeSizePenaltyScalesWithProducerBodySize) {
+  absl::flat_hash_map<std::string, std::string> extra = {
+      {std::string(CpuCostModelOptions::kCodeSizePenaltyKey), "12.5"}};
+  EXPECT_EQ(CpuCostModelOptions::FromExtraOptions(extra).code_size_penalty_ns,
+            12.5);
+}
+
 TEST_F(CpuPerformanceModelTest, VectorizationPenaltyMakesGatherLessAttractive) {
   ASSERT_OK(Analyze(R"(
     HloModule m

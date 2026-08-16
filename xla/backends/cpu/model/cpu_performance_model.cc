@@ -81,6 +81,8 @@ CpuCostModelOptions ApplyOverrides(
                &options.vectorization_penalty);
   SetIfPresent(lookup, CpuCostModelOptions::kMaxCodeDuplicationKey,
                &options.max_code_duplication);
+  SetIfPresent(lookup, CpuCostModelOptions::kCodeSizePenaltyKey,
+               &options.code_size_penalty_ns);
 
   // Clamp the values a benchmark sweep could otherwise use to divide by zero.
   options.threads = std::max<int64_t>(options.threads, 1);
@@ -92,6 +94,7 @@ CpuCostModelOptions ApplyOverrides(
   options.llc_bw = std::max(options.llc_bw, 1e-6);
   options.dram_bw = std::max(options.dram_bw, 1e-6);
   options.max_code_duplication = std::max<int64_t>(options.max_code_duplication, 1);
+  options.code_size_penalty_ns = std::max(options.code_size_penalty_ns, 0.0);
   return options;
 }
 
@@ -120,6 +123,14 @@ int64_t BytesReadFrom(const HloCostAnalysis& cost_analysis,
     }
   }
   return bytes;
+}
+
+// How many instructions a fusion has to emit for this producer. A fusion
+// producer contributes its whole body; anything else is one instruction.
+int64_t EmittedInstructionCount(const HloInstruction& producer) {
+  return producer.opcode() == HloOpcode::kFusion
+             ? producer.fused_instruction_count()
+             : 1;
 }
 
 bool ConcatenatesMinorDimension(const HloInstruction& instr) {
@@ -162,10 +173,11 @@ std::string CpuCostModelOptions::ToString() const {
       "transcendentals_per_ns_per_thread=%g, l2_bytes_per_thread=%d, "
       "llc_bytes=%d, l2_bw_per_thread=%g, llc_bw=%g, dram_bw=%g, "
       "thunk_overhead_ns=%g, vectorization_penalty=%g, "
-      "max_code_duplication=%d}",
+      "max_code_duplication=%d, code_size_penalty_ns=%g}",
       threads, flops_per_ns_per_thread, transcendentals_per_ns_per_thread,
       l2_bytes_per_thread, llc_bytes, l2_bw_per_thread, llc_bw, dram_bw,
-      thunk_overhead_ns, vectorization_penalty, max_code_duplication);
+      thunk_overhead_ns, vectorization_penalty, max_code_duplication,
+      code_size_penalty_ns);
 }
 
 bool DefeatsVectorization(const HloInstruction& instr) {
@@ -298,9 +310,21 @@ absl::StatusOr<CpuRunTimes> CpuPerformanceModel::EstimateRunTimes(
 
   // If the producer has users we are not fusing into, it survives as its own
   // thunk and none of its cost is actually saved.
-  if (producer->user_count() > static_cast<int64_t>(fused_consumers.size())) {
+  const bool producer_survives =
+      producer->user_count() > static_cast<int64_t>(fused_consumers.size());
+  if (producer_survives) {
     result.time_fused += producer_data.exec_time;
   }
+
+  // Charge for the code this fusion duplicates. The producer's body is emitted
+  // once per consumer; if the producer disappears, one of those copies
+  // replaces the original rather than adding to it.
+  const int64_t copies = static_cast<int64_t>(fused_consumers.size());
+  const int64_t duplicated_instructions =
+      EmittedInstructionCount(*producer) *
+      std::max<int64_t>(producer_survives ? copies : copies - 1, 0);
+  result.time_fused += absl::Nanoseconds(options_.code_size_penalty_ns *
+                                         duplicated_instructions);
 
   return result;
 }
