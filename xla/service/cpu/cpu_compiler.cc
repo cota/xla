@@ -1146,8 +1146,18 @@ absl::Status CpuCompiler::RunHloPassesAfterLayoutAssn(
     // and thread synchronization dependencies which would likely increase
     // binary size (and most AOT applications are single-threaded).
     // TODO(b/29630486) Support multi-threaded AOT.
+    // Diagnostic cap on intra-thunk parallelism only. Deliberately NOT
+    // applied to `max_parallelism` above, which also sizes oneDNN's threading;
+    // the point is to vary how many tasks one kernel is split into without
+    // changing the thread pool. A cap of 1 makes this pass a no-op, which is
+    // how to measure what intra-thunk parallelism is actually worth.
+    int64_t parallel_task_limit = max_parallelism;
+    if (std::optional<int64_t> cap = options::MaxParallelTasks(module->config());
+        cap.has_value()) {
+      parallel_task_limit = std::min<int64_t>(parallel_task_limit, *cap);
+    }
     pipeline.AddPass<ParallelTaskAssigner>(
-        max_parallelism, ShapeSizeBytesFunction(), target_machine_features);
+        parallel_task_limit, ShapeSizeBytesFunction(), target_machine_features);
   }
 
   // Copy insertion should be performed immediately before IR emission to

@@ -672,6 +672,80 @@ explained before it is accepted.
             the P2 gate, when the GPU subclass is real and the count is known
             to be final rather than predicted. If P2 needs even one hook that
             mutates queue state, fall back to D8 option (a).
+2026-08-16  D41: HOW TO IMPROVE ParallelTaskAssigner's COST MODEL.
+            Reading DefaultCostModel::GetParallelTaskCount
+            (parallel_task_assignment.cc:80-119), five defects, in impact
+            order. The first one is almost certainly the whole D31 story.
+            DEFECT 1 -- THE THRESHOLD IS OFF BY ~12x, AND IT IS A CLIFF.
+              "I/O bound" is flops_to_bytes_ratio <= 1.0. The physically
+              meaningful boundary is MACHINE BALANCE: peak flops / peak
+              bandwidth. On this box that is 224 cores * 16 flops/ns / ~300
+              bytes/ns = ~12 flops/byte. So everything with a ratio in [1, 12]
+              is memory bound in reality but is classified COMPUTE bound and
+              handed all 224 cores. And because it is a hard branch, crossing
+              it changes the cap 15x. Fusion moves flops and bytes at the same
+              time, so fusion crosses this boundary constantly -- which is
+              exactly the 224 -> 15 flip D31 measured.
+            DEFECT 2 -- TRANSCENDENTALS ARE INVISIBLE.
+              The ratio uses flop_count() only. HloCostAnalysis puts exp / log
+              / tanh / rsqrt in kTranscendentalsKey and NOT in kFlopsKey, so a
+              pure-exp kernel has flop_count == 0, ratio 0, and is classified
+              I/O bound; worse, the I/O branch then sets instruction_cost =
+              bytes_accessed, so its arithmetic is not counted at all. A
+              softmax or GELU fusion is doubly mispriced. (It happens to land
+              in the 15-way regime, which D31 says is the GOOD one, so this bug
+              currently helps by accident.)
+            DEFECT 3 -- NO PER-TASK OVERHEAD TERM.
+              Splitting into p tasks costs p dispatches. The model only has
+              min_cost_per_thread as a proxy, so nothing stops it choosing 224
+              tasks for a kernel where dispatch dominates. Over-partitioning
+              small kernels is the observed pathology.
+            DEFECT 4 -- HARDCODED CACHE SIZE.
+              min_cost_per_thread = 256 << 10 with the comment "256KB L2 Cache
+              size". This machine has ~1 MiB L2 per core. Should come from
+              TargetMachineFeatures, which the pass already holds.
+            DEFECT 5 -- sqrt() IS TAKEN OVER THE WRONG QUANTITY.
+              ceil(sqrt(tsl::port::MaxParallelism())) uses the MACHINE core
+              count, not the configured max_parallelism_. The surrounding
+              std::min makes it harmless today, but it means the cap ignores
+              intra_op_parallelism_threads.
+            WHY sqrt(cores) WORKS AT ALL, which is worth knowing before
+            replacing it: threads needed to saturate memory bandwidth is
+            aggregate_bw / per_core_bw ~= 300/15 = 20 on this box, and
+            ceil(sqrt(224)) = 15. The heuristic is an accidental approximation
+            of the bandwidth-saturation point HERE. There is no reason for that
+            coincidence to survive a different core count or memory system.
+            PROPOSED REPLACEMENT -- pick p by minimising a roofline, not by
+            branching on a ratio:
+                T(p) = max(compute_work / p, bytes / bw_eff(p))
+                       + p * dispatch_overhead
+                bw_eff(p) = min(p * per_core_bw, aggregate_bw)
+                p* = argmin over p in [1, max_parallelism]
+            This is continuous (no cliff), it derives the bandwidth-saturation
+            cap instead of hardcoding sqrt, the overhead term is what stops
+            over-partitioning, and it reuses the SAME roofline as
+            CpuPerformanceModel -- so the fusion model and the partitioner
+            would finally agree about what a kernel costs. p is at most a few
+            hundred, so a scan is free.
+            Optional refinement: a NUMA ceiling. Section 7's side finding
+            (gemma3 1.55x faster confined to one node) says crossing sockets
+            hurts some workloads; cap at cores-per-socket unless the working
+            set justifies the crossing.
+2026-08-16  D42: *** VALIDATE BEFORE MODELLING. *** The lesson of D31/D36/D38
+            applies to ParallelTaskAssigner too: nobody has checked whether its
+            objective tracks measured time, and replacing one unvalidated model
+            with another is not progress.
+            The knob added today (xla_cpu_max_parallel_tasks) makes the
+            ground truth directly measurable for the first time. Sweep it over
+            {1,2,4,8,15,32,64,112,224} on the near-single-kernel benchmarks --
+            sum_axis, mean_axis, layer_norm, argsort_axis, topk_logits,
+            sort_full, depthwise_conv -- and plot time vs task count. That
+            yields the REAL speedup curve and its knee per kernel shape.
+            Then and only then: does the knee land at machine balance? at the
+            bandwidth-saturation point? somewhere else? Fit the model to that,
+            and keep the curves as regression data.
+            This is cheap (each is a single small benchmark) and it is the
+            experiment that should have preceded the fusion cost model too.
 2026-08-16  D39: SHOULD THE COST MODEL MODEL PARALLELISM? Different answers
             for the two mechanisms of D37. The distinction is decided by phase
             order and determinism, not by taste.
@@ -1535,6 +1609,10 @@ Q8. [OPEN, user raised 2026-08-16] Should we add debug flags to disable the two
     USE THEM AS A SECOND REPORTING CHANNEL, NOT AS THE TUNING TARGET (D37).
     Cheapest single experiment that would settle D31: cap the OLD pass's
     partitions at 15 and measure how much of the 1.089x that alone reproduces.
+Q11. [OPEN, user raised 2026-08-16] How should ParallelTaskAssigner's cost
+    model be improved? ANSWERED in D41 (five defects, roofline-based
+    replacement) and D42 (measure the real speedup curves FIRST, using the new
+    xla_cpu_max_parallel_tasks knob).
 Q10. [OPEN, user raised 2026-08-16] Should the cost model capture how
     parallelism is exploited? ANSWERED in D39: yes for intra-thunk (it is a
     deterministic function of flops/bytes that the model already computes) but

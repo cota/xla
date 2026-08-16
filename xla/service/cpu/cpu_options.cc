@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/service/cpu/cpu_options.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -50,6 +51,17 @@ bool IsMsanEnabled(const HloModuleConfig& config) {
 #else
   return false;
 #endif
+}
+
+std::optional<int64_t> MaxParallelTasks(const HloModuleConfig& config) {
+  const auto& extra_options_map =
+      config.debug_options().xla_backend_extra_options();
+  auto it = extra_options_map.find(kMaxParallelTasks);
+  int64_t value;
+  if (it == extra_options_map.end() || !absl::SimpleAtoi(it->second, &value)) {
+    return std::nullopt;
+  }
+  return std::max<int64_t>(value, 1);
 }
 
 bool UsePriorityFusion(const HloModuleConfig& config) {

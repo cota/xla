@@ -58,6 +58,8 @@ inline constexpr absl::string_view kDisableTiledEmitter =
     "xla_cpu_disable_tiled_emitter";
 inline constexpr absl::string_view kXlaCpuEnableMsan = "xla_cpu_enable_msan";
 inline constexpr absl::string_view kPriorityFusion = "xla_cpu_priority_fusion";
+inline constexpr absl::string_view kMaxParallelTasks =
+    "xla_cpu_max_parallel_tasks";
 
 bool OptimizeForSizeRequested(const HloModuleConfig& config);
 bool IsMsanEnabled(const HloModuleConfig& config);
@@ -82,6 +84,14 @@ bool EnableExperimentalTiling(const HloModuleConfig& config);
 // CpuPriorityFusion. Off unless xla_cpu_priority_fusion=true is passed in
 // xla_backend_extra_options.
 bool UsePriorityFusion(const HloModuleConfig& config);
+
+// Upper bound on the number of parallel tasks ParallelTaskAssigner may split a
+// single kernel into. Unset means "no cap beyond the intra-op thread count".
+// A cap of 1 disables intra-thunk parallelism entirely, which is the only way
+// to measure what that mechanism is worth without also resizing the thread
+// pool (intra_op_parallelism_threads does both). Diagnostic; see the project
+// plan's D37/D40.
+std::optional<int64_t> MaxParallelTasks(const HloModuleConfig& config);
 
 }  // namespace xla::cpu::options
 
