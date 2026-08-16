@@ -1,22 +1,32 @@
 ================================================================================
 PROBLEM.txt — Adopt XLA:GPU's PriorityFusion mechanism for XLA:CPU
 ================================================================================
-STATUS:    P5 GATE MET; PLATEAU REACHED. Full suite, 34 benchmarks, 3 reps:
-               exec    geomean 1.054x  (full-set p99 noise = 3.1% -> REAL)
-               compile geomean 0.861x  worst 0.379x  (REAL regression)
-           Suite green (zero new failures vs the D21 baseline, flag ON).
-           *** BUT READ D31 BEFORE ACTING ON THE WIN. *** A large part of it
-           is NOT the cost model working -- it is the fusion shape flipping
-           ParallelTaskAssignment between its 224-way and 15-way partitioning
-           regimes. That makes the win real but fragile and machine-specific.
-           Five tuning rounds; nothing beat the near-default config (D25, D29).
-           Q7 ANSWERED (user, 2026-08-16): keep the default OFF and build the
-           code-size cost term. Done (D32) and TUNED (D33). Best config is
-           code_size_penalty_ns=1, which recovers a large part of the compile
-           regression at NO execution cost:
-               exec    1.054x -> 1.076x  (but see D33: unchanged in truth)
-               compile 0.861x -> 0.922x, worst 0.379x -> 0.495x
-           Default remains OFF per Q7.
+STATUS:    P5 COMPLETE — PLATEAU REACHED AFTER 7 TUNING ROUNDS.
+           P1-P5 all done. Default remains OFF (user decision, Q7).
+
+           BEST CONFIG (pooled 6 reps each side, full 34-benchmark suite):
+               --xla_backend_extra_options=xla_cpu_priority_fusion=true,\
+                                           xla_cpu_pf_code_size_penalty_ns=1
+               exec    geomean 1.089x   worst 0.969x   (p99 noise 3.1%)
+               compile geomean 0.901x   worst 0.492x   (noise ~4%)
+           CPU suite: 260 pass / 11 fail == the D21 pre-existing baseline,
+           zero new failures. GPU priority_fusion_test passes. R3 never bent:
+           no existing test was modified anywhere in this work.
+
+           *** READ D31 AND D36 BEFORE BUILDING ON THIS. *** The execution win
+           is real but is largely NOT the cost model working: it comes from
+           fusion shape flipping ParallelTaskAssignment between its 224-way and
+           15-way partitioning regimes (D31), and the memory-traffic term that
+           was supposed to be the whole CPU-specific premise has now been shown
+           inert twice, once broken and once fixed (D35, D36).
+
+           NEXT ACTIONS, in value order:
+             1. Test D31 directly: cap the OLD pass's partitions at 15 and see
+                how much of the 1.089x it reproduces. If most, the win belongs
+                in parallel_task_assignment.cc, not here.
+             2. P1+P2 are independently useful and upstreamable today
+                (pure refactor, GPU unchanged, 1412 -> 942 lines).
+             3. Section 11 lists 17 things already tried and rejected.
 UPDATED:   2026-08-16
 BRANCH:    pf-cpu
 BASE SHA:  75216e7027
@@ -662,6 +672,35 @@ explained before it is accepted.
             the P2 gate, when the GPU subclass is real and the count is known
             to be final rather than predicted. If P2 needs even one hook that
             mutates queue state, fall back to D8 option (a).
+2026-08-16  D36: THE CACHE-TIER FIX (D35) DOES NOT HELP, AND dram_bw IS
+            GENUINELY FLAT. Both measured on the full suite, 3 reps.
+              (a) Tier fix A/B, penalty=1 on both sides, nothing else changed:
+                      full-csp1    exec 1.076x  compile 0.922x
+                      full-tierfix exec 1.059x  compile 0.917x
+                      direct A/B:  exec 0.984x  compile 0.995x
+                  0.984x is a 1.6% deviation, inside the 3.1% p99 threshold.
+                  So: NEUTRAL. Fixing a 700x error in the memory term changed
+                  nothing measurable.
+              (b) R-2 RETESTED VALIDLY. dram_bw 20 -> 80, now that the DRAM
+                  tier is actually reachable: exec 1.016x. Inside the
+                  threshold. STILL FLAT.
+            So R-2's CONCLUSION was right even though its EXPERIMENT was
+            invalid (D35). Worth separating those two things: the original
+            sweep proved nothing because the constant was never read, but the
+            re-run with it reachable agrees. dram_bw does not matter on this
+            benchmark suite.
+            DECISION: KEEP the tier fix anyway. A model that prices a 100 MiB
+            working set at 14 TB/s is indefensible regardless of what this
+            particular suite measures, and D3 requires the model to be
+            physically motivated and to generalise beyond these 34 benchmarks.
+            The measured cost of keeping it is zero (inside noise).
+            WHAT THIS SAYS ABOUT THE PROJECT: the memory-traffic side of the
+            cost model -- the entire CPU-specific premise per D17 -- has now
+            been shown not to drive results on this suite, twice, once with a
+            broken implementation and once with a working one. Combined with
+            D31 (the execution win is largely a ParallelTaskAssignment
+            partitioning artifact), the fair summary is that priority fusion
+            helps XLA:CPU here for reasons the cost model does not model.
 2026-08-16  D34: reproducibility + pooled statistics for the P5-c result.
             Ran code_size_penalty_ns=1 TWICE independently (full-csp1,
             full-csp1b). Same-config-vs-same-config:
@@ -1170,6 +1209,18 @@ explained before it is accepted.
             0.861x. Details and the caveat about the noise floor: D26.
             Compile-time root cause investigated and found to be code bloat,
             not the D23 rebuild: D27. New knob: D28.
+2026-08-16  P5 COMPLETE. Seven tuning rounds. Only one produced an improvement
+            (the code-size term, and only on the compile tail). Final numbers
+            and per-benchmark table above; commits 453724ea94, 31c67f0f29,
+            db5cd793ed, 60a6119319, d1235474df.
+            Findings that matter more than the numbers:
+              D31 -- the execution win is largely a ParallelTaskAssignment
+                     partitioning artifact, not cost-model reasoning.
+              D36 -- the memory-traffic term is inert on this suite, verified
+                     both before and after fixing a 700x bug in it.
+              D35 -- that bug was found by logging the resolved options, which
+                     also showed threads=224 and invalidated part of D25.
+            Section 11 (REJECTED IDEAS) added so none of this is re-run.
             Commit 453724ea94.
 2026-08-16  P5 GATE MET. Full-set noise floor measured (D29): p99 = 3.1% at 3
             reps, so exec 1.054x is a REAL win and compile 0.861x is a REAL
@@ -1195,8 +1246,60 @@ BASELINE NUMBERS (P0-c, 2026-08-16, unpinned, 7 reps, median)
       sum_axis_1x4096x1024_bf16         0.244/    2.84
       layer_norm_1x4096x768_bf16        0.141/    4.31
   full suite:  DONE 2026-08-16. Tags full-off / full-off-b (baseline pair, used
-               for the noise floor in section 7) and full-on / full-dup1
-               (candidates). 34 benchmarks, 3 reps each.
+               for the noise floor in section 7) and full-on / full-dup1 /
+               full-csp1 / full-csp1b / full-csp3 / full-csp10 / full-tierfix /
+               full-tierfix-dram80 (candidates). 34 benchmarks, 3 reps each.
+
+FINAL P5 RESULT (2026-08-16). Baseline = CpuInstructionFusion. Candidate =
+CpuPriorityFusion with code_size_penalty_ns=1. Pooled 6 reps on each side
+(full-off + full-off-b vs full-csp1 + full-csp1b), median per benchmark.
+Speedup > 1.000x means priority fusion is faster.
+
+  benchmark                                       exec    compile
+  --------------------------------------------------------
+  jax.issue.33666.linx.slow_0428.module_0003   1.926x   0.898x
+  argsort_axis_1024x512_bf16                   1.718x   0.834x
+  dynamic_slice_loop_1x2048x768_bf16           1.554x   1.034x
+  jax.b380427514.dynamic                       1.419x   0.783x
+  gemma3_1b_flax_sample_loop                   1.328x   0.894x
+  gemma3_1b_flax_call                          1.294x   0.918x
+  jax.b380427514.regular                       1.251x   0.732x
+  in_place_dynamic_update_slice_fusion         1.070x   0.918x
+  dlrm_keras_jax_f32_test_step                 1.046x   1.076x
+  gemma2_2b_keras_jax                          1.031x   0.856x
+  xnn.parallel_dots.optimized                  1.027x   0.964x
+  jax.issue.33666.linx.frag_0100.module_0009   1.024x   0.924x
+  jax.issue.33666.linx.frag_0100.module_0005   1.022x   0.985x
+  mha_block_1x12x128x64_bf16                   1.021x   1.166x
+  jax.issue.33666.linx.frag_0428.module_0002   1.021x   1.005x
+  sum_axis_1x4096x1024_bf16                    1.018x   0.998x
+  jax.issue.33666.linx.slow_0100.module_0007   1.014x   0.932x
+  xnn.sequential_dots.optimized                1.011x   0.965x
+  bench_scan_N2000_M3                          1.007x   0.998x
+  jax.issue.33666.linx.frag_0428.module_0009   1.005x   0.928x
+  layer_norm_1x4096x768_bf16                   1.004x   1.001x
+  diffrax.b380012920                           1.003x   0.621x
+  jax.issue.33666.linx.frag_0428.module_0004   1.002x   0.945x
+  jax.b380442861                               1.002x   0.945x
+  depthwise_conv_3x3_1x256x56x56_bf16          0.998x   0.995x
+  jax.issue.33666.linx.frag_0100.module_0019   0.998x   0.953x
+  sort_full_1024x4096_bf16                     0.997x   0.905x
+  topk_logits_k10_1x50000_bf16                 0.986x   0.899x
+  dlrm_keras_jax_f32_train_step                0.985x   0.960x
+  jax.issue.33666.linx.slow_0428.module_0006   0.977x   0.509x
+  mean_axis_1x4096x1024_bf16                   0.975x   1.003x
+  bench_mass_matrix_35                         0.974x   0.916x
+  jax.issue.33666.linx.slow_0100.module_0013   0.973x   0.492x
+  resnet50_keras_jax_f32                       0.969x   1.175x
+  --------------------------------------------------------
+  GEOMEAN (34 benchmarks)                      1.089x   0.901x
+
+  Exec p99 noise floor is 3.1% at 3 reps, so 1.089x is a result. Compile
+  geomean noise is ~4%, so 0.901x is marginal on the mean -- but the tail is
+  not: the two worst compile regressions were 0.40x/0.42x before the code-size
+  term and are 0.73x/0.78x after it.
+  thunk_overhead_ns=30 was used in these runs but is NOT required; it measured
+  1.000x against the 300 default at 7 reps (D25).
 
 ================================================================================
 10. OPEN QUESTIONS
@@ -1260,11 +1363,12 @@ R-1  Tuning `threads` to match the real core count.  FLAT, but see D35 --
      The "default" was never 8: the benchmark's module config supplies
      intra_op_parallelism_threads=224, so the 224 point was a no-op and only
      15 was a real test. Detail: D25, corrected by D35.
-R-2  Tuning `dram_bw`.  FLAT -- BUT THE EXPERIMENT WAS INVALID. 5 -> 1.001x,
-     80 -> 0.988x. D35 found why: with threads=224 the aggregate L2 tier
-     (224 MiB) exceeded llc_bytes (32 MiB), so the DRAM tier was unreachable
-     and dram_bw was never read. RETEST after the D35 fix before believing
-     this one. Detail: D25 -> D35.
+R-2  Tuning `dram_bw`.  FLAT -- confirmed, but only on the second attempt.
+     First sweep (5 -> 1.001x, 80 -> 0.988x) was INVALID: the DRAM tier was
+     unreachable and the constant was never read (D35). Re-run after the tier
+     fix with the constant genuinely live: 20 -> 80 gives 1.016x, inside the
+     3.1% threshold. So the conclusion stands but the first experiment did not
+     support it. Detail: D25 -> D35 -> D36.
 R-3  Tuning `vectorization_penalty`.  FLAT. 1 -> 0.990x, 8 -> 0.994x. D25.
 R-4  Tuning `thunk_overhead_ns` for a win.  NO WIN AVAILABLE.
      It only matters when badly WRONG: 0..300 are indistinguishable, 3000 is a
@@ -1297,6 +1401,12 @@ R-10 Relaxing the "producer is itself a fusion" check in CanFuse to allow
      fusion merging.  RIGHT IDEA, WRONG PLACE. That check is unreachable,
      because CanBeLoopFused() rejects kFusion first. The fix belongs in the
      loop-fusibility test (IsMergeableLoopFusion). D22.
+
+R-17 Fixing the cache-tier bandwidth bug to unlock the memory model.  NEUTRAL.
+     The tier fix corrects a 700x underestimate of memory time and is kept for
+     correctness, but it changes execution by 0.984x -- inside noise. The
+     memory-traffic side of the model does not drive results on this suite,
+     whether broken or working. D35, D36.
 
 --- BENCHMARKING METHODOLOGY ---
 R-11 Trusting the 5-benchmark fast set.  IT IS THE WRONG SAMPLE.
