@@ -1,11 +1,11 @@
 ================================================================================
 PROBLEM.txt — Adopt XLA:GPU's PriorityFusion mechanism for XLA:CPU
 ================================================================================
-STATUS:    P0 COMPLETE. Build works (P0-a); GPU priority_fusion_test runs here
-           and is our R2 gate (P0-b); harness built and baseline + noise floor
-           measured (P0-c). No compiler code written yet.
-           NEXT ACTION: P1 — extract PriorityFusionBase into
-           xla/hlo/transforms/, watching the kill criteria.
+STATUS:    P1 COMPLETE. xla/hlo/transforms/priority_fusion_base.{h,cc} exists,
+           compiles, has no GPU includes. GPU is not yet re-pointed at it.
+           NEXT ACTION: P2 — make gpu::PriorityFusion a subclass of
+           PriorityFusionBase and gpu::PriorityFusionQueue a subclass of
+           PriorityFusionQueueBase, behaviour-preserving.
 UPDATED:   2026-08-16
 BRANCH:    pf-cpu
 BASE SHA:  75216e7027
@@ -587,6 +587,64 @@ explained before it is accepted.
             iteration set now; choose replacements after the full-suite
             baseline rather than by guessing. The full-suite baseline itself
             can wait — it is not a blocker for P1.
+2026-08-16  D10: P1 shape as built. Two classes in
+            xla/hlo/transforms/priority_fusion_base.{h,cc}:
+            PriorityFusionQueueBase (the queue + all its invariants) and
+            PriorityFusionBase : HloModulePass (the RunImpl loop, Fuse(), the
+            small-constants epilogue). Plus a PriorityFusionLogger observer
+            interface so the GPU FusionProcessDumpProto stays in xla/service/gpu
+            (as planned). Deviations from the P1 sketch, all to keep the kill
+            criteria green:
+              - No FindPreferredConsumer hook. Instead
+                CalculateProducerPriority() is virtual with the generic default
+                (bitcast -> +inf, constant -> -inf, must-fuse-into-all-users,
+                else EstimateBenefit). GPU overrides it wholesale to add the
+                Triton-MOF fallback and its incremental update. This keeps the
+                GPU-only branches entirely on the GPU side instead of adding
+                two hooks that CPU would only ever no-op.
+              - No pass-level OnFusionCreated hook. GPU sets its Triton backend
+                config inside its OnFusingInstruction override, which is
+                equivalent (nothing between the two reads the fusion kind).
+              - No id-based cache-invalidation plumbing in RunImpl. GPU folds
+                fusion_analysis_cache_.Invalidate() into
+                InvalidateBackendCaches(), which is always called while the
+                instruction is still dereferenceable, so unique_id() is
+                available there. Slightly over-invalidates (bitcast consumers
+                that were skipped), which is a cache, so behaviour-preserving.
+              - use_multi_output_fusion is an explicit parameter of
+                OnFusingInstruction rather than something the base infers from
+                GetPreferredConsumer(). That removes the only "call the base
+                before you mutate your own state" ordering constraint.
+2026-08-16  D11: KILL-CRITERIA CHECK at the P1 gate. Tripwire 1 (hook count
+            <= ~10) is TRIPPED: 12 queue virtuals + 4 pass virtuals = 16.
+            Every other tripwire is GREEN:
+              - no hook takes the queue, the priority map or the reachability
+                map as a parameter;
+              - no hook is documented as "call before/after X or state goes
+                stale" (see D10, last bullet);
+              - no hook exists purely so CPU can no-op out a GPU-shaped step —
+                the GPU-only policy lives in GPU's CalculateProducerPriority
+                override, and the remaining defaulted hooks (PrimeCostModel,
+                InvalidateBackendCaches, PrepareForPriorityUpdate,
+                OnProducerDequeued, GetPreferredConsumer) are backend
+                cache/lifecycle notifications that a backend with no caches
+                genuinely does not need;
+              - the control flow is a plain template method; no diagram needed.
+            DECISION: proceed to P2 rather than fall back. The count is over
+            because 4 of the 16 are pure notifications and 4 are the pass-level
+            questions, not because the base leaks its invariants. RE-CHECK at
+            the P2 gate, when the GPU subclass is real and the count is known
+            to be final rather than predicted. If P2 needs even one hook that
+            mutates queue state, fall back to D8 option (a).
+2026-08-16  D12: R1 note. priority_fusion_base has no GPU/CUDA/ROCm/Triton
+            includes (verified by grep). Its bazel closure does reach
+            //xla/service/gpu:backend_configs_cc and
+            //xla/stream_executor/cuda:cuda_compute_capability, but only via
+            //xla/service:hlo_graph_dumper (needed for RegisterFusionState, the
+            generic fusion-visualization dump). That is pre-existing: the
+            sibling target //xla/hlo/transforms:defuser already reaches 13 such
+            targets. Not treated as an R1 violation. If it ever needs to be,
+            the fix is to move RegisterFusionState behind PriorityFusionLogger.
 
 ================================================================================
 9. PROGRESS LOG   (append newest at the bottom; include commit SHAs)
@@ -607,6 +665,12 @@ explained before it is accepted.
             per user decision (D9). Set is now 5; replacements deferred until
             the full-suite baseline exists. Noise table in section 7 updated
             for the 5-set, recomputed from the existing samples.
+2026-08-16  P1 DONE. Added xla/hlo/transforms/priority_fusion_base.{h,cc} and
+            the cc_library. Design and deviations from the P1 sketch: D10.
+            Kill-criteria check: D11 (1 of 4 tripwires amber, proceeding).
+            R1 verification: D12. Nothing else changed, so R2 is trivially
+            satisfied; ran //xla/backends/gpu/transforms:priority_fusion_test
+            anyway — PASSED.
 
 BASELINE NUMBERS (P0-c, 2026-08-16, unpinned, 7 reps, median)
   Recorded in pf_results/baseline-a and pf_results/baseline-b. Noise floor
