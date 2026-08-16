@@ -1,0 +1,180 @@
+{
+  "context": {
+    "date": "2026-08-16T03:32:57+00:00",
+    "host_name": "t1v-n-636c085a-w-0",
+    "executable": "/mnt/disks/workspace/src/.slopmux/checkouts/xla/pf-cpu/bazel-bin/xla/backends/cpu/benchmarks/hlo_benchmark_test",
+    "num_cpus": 224,
+    "mhz_per_cpu": 1000,
+    "cpu_scaling_enabled": false,
+    "caches": [
+      {
+        "type": "Data",
+        "level": 1,
+        "size": 49152,
+        "num_sharing": 2
+      },
+      {
+        "type": "Instruction",
+        "level": 1,
+        "size": 32768,
+        "num_sharing": 2
+      },
+      {
+        "type": "Unified",
+        "level": 2,
+        "size": 2097152,
+        "num_sharing": 2
+      },
+      {
+        "type": "Unified",
+        "level": 3,
+        "size": 272629760,
+        "num_sharing": 112
+      }
+    ],
+    "load_avg": [1.15674,1.4375,4.05322],
+    "library_build_type": "release"
+  },
+  "benchmarks": [
+    {
+      "name": "BM_HloModule/gemma3_1b_flax_call/process_time",
+      "family_index": 0,
+      "per_family_instance_index": 0,
+      "run_name": "BM_HloModule/gemma3_1b_flax_call/process_time",
+      "run_type": "iteration",
+      "repetitions": 1,
+      "repetition_index": 0,
+      "threads": 1,
+      "iterations": 1,
+      "real_time": 1.4006733894348145e+08,
+      "cpu_time": 1.0814210359999990e+10,
+      "time_unit": "ns"
+    },
+    {
+      "name": "BM_HloModule/dlrm_keras_jax_f32_train_step/process_time",
+      "family_index": 1,
+      "per_family_instance_index": 0,
+      "run_name": "BM_HloModule/dlrm_keras_jax_f32_train_step/process_time",
+      "run_type": "iteration",
+      "repetitions": 1,
+      "repetition_index": 0,
+      "threads": 1,
+      "iterations": 8,
+      "real_time": 8.2585215568542480e+06,
+      "cpu_time": 8.8257967249999687e+07,
+      "time_unit": "ns"
+    },
+    {
+      "name": "BM_HloModule/resnet50_keras_jax_f32/process_time",
+      "family_index": 2,
+      "per_family_instance_index": 0,
+      "run_name": "BM_HloModule/resnet50_keras_jax_f32/process_time",
+      "run_type": "iteration",
+      "repetitions": 1,
+      "repetition_index": 0,
+      "threads": 1,
+      "iterations": 3,
+      "real_time": 2.1537065505981445e+07,
+      "cpu_time": 2.3235037066666564e+08,
+      "time_unit": "ns"
+    },
+    {
+      "name": "BM_HloModule/mha_block_1x12x128x64_bf16/process_time",
+      "family_index": 3,
+      "per_family_instance_index": 0,
+      "run_name": "BM_HloModule/mha_block_1x12x128x64_bf16/process_time",
+      "run_type": "iteration",
+      "repetitions": 1,
+      "repetition_index": 0,
+      "threads": 1,
+      "iterations": 481,
+      "real_time": 3.5396732560314407e+05,
+      "cpu_time": 1.4275110602910896e+06,
+      "time_unit": "ns"
+    },
+    {
+      "name": "BM_HloModule/jax.b380442861/process_time",
+      "family_index": 4,
+      "per_family_instance_index": 0,
+      "run_name": "BM_HloModule/jax.b380442861/process_time",
+      "run_type": "iteration",
+      "repetitions": 1,
+      "repetition_index": 0,
+      "threads": 1,
+      "iterations": 181,
+      "real_time": 2.2901487613909813e+06,
+      "cpu_time": 4.0206528342541326e+06,
+      "time_unit": "ns"
+    },
+    {
+      "name": "BM_CompileHloModule/gemma3_1b_flax_call/process_time",
+      "family_index": 5,
+      "per_family_instance_index": 0,
+      "run_name": "BM_CompileHloModule/gemma3_1b_flax_call/process_time",
+      "run_type": "iteration",
+      "repetitions": 1,
+      "repetition_index": 0,
+      "threads": 1,
+      "iterations": 1,
+      "real_time": 1.3151257038116455e+09,
+      "cpu_time": 2.9601479530000033e+09,
+      "time_unit": "ns"
+    },
+    {
+      "name": "BM_CompileHloModule/dlrm_keras_jax_f32_train_step/process_time",
+      "family_index": 6,
+      "per_family_instance_index": 0,
+      "run_name": "BM_CompileHloModule/dlrm_keras_jax_f32_train_step/process_time",
+      "run_type": "iteration",
+      "repetitions": 1,
+      "repetition_index": 0,
+      "threads": 1,
+      "iterations": 1,
+      "real_time": 2.2003722190856934e+08,
+      "cpu_time": 1.3973326210000038e+09,
+      "time_unit": "ns"
+    },
+    {
+      "name": "BM_CompileHloModule/resnet50_keras_jax_f32/process_time",
+      "family_index": 7,
+      "per_family_instance_index": 0,
+      "run_name": "BM_CompileHloModule/resnet50_keras_jax_f32/process_time",
+      "run_type": "iteration",
+      "repetitions": 1,
+      "repetition_index": 0,
+      "threads": 1,
+      "iterations": 1,
+      "real_time": 1.3785123825073242e+08,
+      "cpu_time": 5.5072236700000584e+08,
+      "time_unit": "ns"
+    },
+    {
+      "name": "BM_CompileHloModule/mha_block_1x12x128x64_bf16/process_time",
+      "family_index": 8,
+      "per_family_instance_index": 0,
+      "run_name": "BM_CompileHloModule/mha_block_1x12x128x64_bf16/process_time",
+      "run_type": "iteration",
+      "repetitions": 1,
+      "repetition_index": 0,
+      "threads": 1,
+      "iterations": 3,
+      "real_time": 5.5672009785970055e+07,
+      "cpu_time": 2.1878111966666818e+08,
+      "time_unit": "ns"
+    },
+    {
+      "name": "BM_CompileHloModule/jax.b380442861/process_time",
+      "family_index": 9,
+      "per_family_instance_index": 0,
+      "run_name": "BM_CompileHloModule/jax.b380442861/process_time",
+      "run_type": "iteration",
+      "repetitions": 1,
+      "repetition_index": 0,
+      "threads": 1,
+      "iterations": 5,
+      "real_time": 3.7631225585937500e+07,
+      "cpu_time": 1.2139891859999922e+08,
+      "time_unit": "ns"
+    }
+  ]
+}

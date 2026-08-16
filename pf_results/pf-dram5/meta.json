@@ -1,0 +1,15 @@
+{
+  "tag": "pf-dram5",
+  "set": "fast",
+  "xla_flags": "--xla_backend_extra_options=xla_cpu_priority_fusion=true,xla_cpu_pf_thunk_overhead_ns=30,xla_cpu_pf_dram_bw=5",
+  "reps": 3,
+  "pin": null,
+  "git_sha": "6516e070924852fc951fece07afbdbe022a7a9c8",
+  "benchmarks": [
+    "gemma3_1b_flax_call",
+    "dlrm_keras_jax_f32_train_step",
+    "resnet50_keras_jax_f32",
+    "mha_block_1x12x128x64_bf16",
+    "jax.b380442861"
+  ]
+}

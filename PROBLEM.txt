@@ -1,12 +1,15 @@
 ================================================================================
 PROBLEM.txt — Adopt XLA:GPU's PriorityFusion mechanism for XLA:CPU
 ================================================================================
-STATUS:    P5-a COMPLETE. CPU suite with the flag ON is 260 pass / 11 fail,
-           i.e. exactly the D21 pre-existing baseline. Two real bugs found and
-           fixed (D22, D23), both with regression tests; 16 tests in
-           cpu_priority_fusion_test. No test was modified.
-           NEXT ACTION: P5-b — benchmark sweep, flag ON vs OFF, 7 reps on the
-           fast set (threshold 1.7% geomean). Then P5-c tuning.
+STATUS:    P5-b DONE, P5-c round 1-3 DONE. RESULT SO FAR: THE PASS IS
+           NEUTRAL, NOT A WIN. Best confirmed config (thunk_overhead_ns=30) is
+           1.000x exec geomean at 7 reps vs CpuInstructionFusion, and ~4%
+           slower to compile. Four constants swept; only thunk_overhead_ns has
+           any leverage, and only in the badly-wrong direction (D24, D25).
+           NEXT ACTION: full-suite (37 benchmark) run, flag ON vs OFF. It is
+           owed anyway (section 9), it gives a much larger geomean sample than
+           the 5-benchmark fast set, and it is the last cheap place a real win
+           could be hiding before concluding P5.
 UPDATED:   2026-08-16
 BRANCH:    pf-cpu
 BASE SHA:  75216e7027
@@ -637,6 +640,44 @@ explained before it is accepted.
             the P2 gate, when the GPU subclass is real and the count is known
             to be final rather than predicted. If P2 needs even one hook that
             mutates queue state, fall back to D8 option (a).
+2026-08-16  D24: P5-b RESULT. Flag ON vs OFF, fast set, 7 reps each
+            (threshold 1.7% geomean, per section 7):
+                exec    geomean 0.992x  worst 0.957x
+                compile geomean 1.001x  worst 0.881x
+            0.992x is INSIDE the noise floor, so the honest reading is "no
+            significant change", not "a small regression".
+            The pass is definitely doing its job -- it is not a no-op:
+                benchmark   kernels OFF->ON   total instrs   exec
+                gemma3      1910 -> 1234      +6%            0.957x
+                dlrm         150 ->  138      +19%           0.985x
+                resnet50     162 ->  115      -27%           0.988x
+            Fewer, larger kernels everywhere. The two benchmarks that GAINED
+            instructions (duplication) are the two that lost time; the one that
+            lost instructions did not. That is the signal to chase: the model
+            under-prices duplication, or over-prices kernel removal.
+2026-08-16  D25: P5-c ROUNDS 1-3, single-constant sensitivities on the fast
+            set. 3 reps unless noted (threshold 2.6%; 7 reps = 1.7%).
+              thunk_overhead_ns: 0 -> 1.010x, 3 -> 1.009x, 30 -> 1.017x,
+                100 -> 0.980x, 300 (default) -> 0.992x, 3000 -> 0.918x
+                (worst 0.713x).
+                *** 30 CONFIRMED AT 7 REPS: 1.000x. The 1.017x was noise. ***
+                Real conclusion: the constant only matters when it is badly
+                WRONG. Anything in 0..300 is indistinguishable; 3000 is a
+                disaster. A GPU-sized 1us launch cost would have been a
+                disaster too, which is worth knowing.
+              threads:  15 -> 0.997x, 224 -> 0.994x (default 8). FLAT.
+                This refutes the hypothesis that the default of 8 on a
+                224-core box was a high-leverage mis-parameterization. It is
+                still wrong (parallel_task_assignment.cc:98 caps partitions at
+                ceil(sqrt(224)) = 15, which is what the dumps show), but it is
+                not what is binding.
+              dram_bw: 5 -> 1.001x, 80 -> 0.988x (default 20). FLAT.
+                Notable because D17 predicted this was the model's core
+                CPU-specific mechanism. On this benchmark set it is not.
+              vectorization_penalty: 1 -> 0.990x, 8 -> 0.994x (default 2).
+                FLAT.
+            CONCLUSION: the cost model's constants do not move the geomean on
+            these 5 benchmarks. Tuning them further is not where a win is.
 2026-08-16  D22: FIRST P5-a BUG -- a ported veto that is order-dependent.
             CpuInstructionFusion refuses a producer that is already a fusion
             ("Not fusing: producer is itself a fusion node", and in practice
@@ -862,6 +903,13 @@ explained before it is accepted.
             D23 (stale FusionNodeIndexingEvaluation cache crash). Both have
             regression tests. No existing test was modified, so R3 holds
             without needing the overfit-test escape hatch at all.
+            Commit 6516e07092.
+2026-08-16  P5-b + P5-c rounds 1-3. Measured tags in pf_results/: pf-off-1 and
+            pf-ovh30-c7 are the 7-rep pair; pf-on-1 is the 7-rep default-config
+            candidate; pf-thr15/thr224/ovh0/ovh3/ovh30/ovh100/ovh3k/dram5/
+            dram80/vp1/vp8 are 3-rep sweep points. Findings: D24, D25.
+            Bottom line: neutral on execution, ~4% worse on compile. No win to
+            commit yet.
 
 BASELINE NUMBERS (P0-c, 2026-08-16, unpinned, 7 reps, median)
   Recorded in pf_results/baseline-a and pf_results/baseline-b. Noise floor
