@@ -70,6 +70,31 @@ bool CanBeLoopFused(const HloInstruction& hlo) {
          hlo.opcode() == HloOpcode::kTranspose;
 }
 
+// An existing loop fusion whose contents can be merged into a consumer.
+//
+// CpuInstructionFusion never allows this: CanBeLoopFused() is false for a
+// kFusion, so a producer that is already a fusion is always refused. That is
+// nearly free there and ruinous here, because the two passes visit the graph in
+// opposite orders. InstructionFusion walks the post-order in REVERSE, so a
+// consumer is processed before its producers and absorbs them while they are
+// still plain instructions; a producer that has already become a fusion is a
+// rare corner. PriorityFusion instead dequeues by benefit, so a producer very
+// often becomes a fusion before its consumer is considered -- and refusing the
+// merge then leaves a chain of separate kernels, each materializing a full
+// intermediate.
+//
+// Merging is well supported: PriorityFusionBase::Fuse() calls
+// MergeFusionInstruction() for a fusion producer, the same path XLA:GPU relies
+// on, and code growth stays bounded by the CodeDuplicationTooHigh check.
+//
+// Only kLoop qualifies. A kOutput fusion (dot+add) has its own emitter path and
+// would be lost by merging it into a loop; custom fusions are opaque and are
+// already excluded by IsFusible().
+bool IsMergeableLoopFusion(const HloInstruction& hlo) {
+  return hlo.opcode() == HloOpcode::kFusion &&
+         hlo.fusion_kind() == HloInstruction::FusionKind::kLoop;
+}
+
 bool IsNonComplexNonBatchedMatrixVectorDot(const HloInstruction* hlo) {
   const Shape& hlo_shape = hlo->shape();
   return !ShapeUtil::ElementIsComplex(hlo_shape) &&
@@ -262,9 +287,6 @@ class CpuPriorityFusionQueue : public PriorityFusionQueueBase {
   void InvalidateBackendCaches(HloInstruction* instruction,
                                int64_t unique_id) override {
     performance_model_.Invalidate(*instruction);
-    // The indexing evaluation is keyed on a fusion whose contents just
-    // changed. Drop it; CanFuse() rebuilds it on demand.
-    fusion_node_evaluations_.erase(instruction);
   }
 
   absl::StatusOr<Priority> EstimateBenefit(
@@ -325,7 +347,7 @@ class CpuPriorityFusionQueue : public PriorityFusionQueueBase {
           "Bailing because producer can be output-fused into some operand.");
     }
 
-    if (!CanBeLoopFused(*producer)) {
+    if (!CanBeLoopFused(*producer) && !IsMergeableLoopFusion(*producer)) {
       return FusionDecision::Forbid("Producer is not loop-fusible.");
     }
 
@@ -359,23 +381,24 @@ class CpuPriorityFusionQueue : public PriorityFusionQueueBase {
       }
     }
 
-    // Merging one fusion into another is not supported on CPU.
-    if (producer->opcode() == HloOpcode::kFusion) {
-      return FusionDecision::Forbid(
-          "Not fusing: producer is itself a fusion node.");
-    }
+    // Non-loop fusion producers were already refused by the loop-fusibility
+    // check above; see IsMergeableLoopFusion().
 
     // Don't fuse if it would cause too much code duplication, because of
     // inefficiencies in the fusion emitter.
     // TODO(b/119692968): Remove once the emitter handles arbitrary fusions.
     if (may_duplicate_ && consumer->opcode() == HloOpcode::kFusion) {
-      auto it = fusion_node_evaluations_.find(consumer);
-      if (it == fusion_node_evaluations_.end()) {
-        it = fusion_node_evaluations_
-                 .emplace(consumer, FusionNodeIndexingEvaluation(consumer))
-                 .first;
-      }
-      if (it->second.CodeDuplicationTooHigh(producer)) {
+      // Built fresh every time rather than cached per fusion.
+      // CpuInstructionFusion can cache it because it owns FuseInstruction() and
+      // keeps the evaluation in sync there (RemoveFusionOperand +
+      // UpdateEvaluationCache) on every single fuse. Here the HLO surgery
+      // happens in PriorityFusionBase::Fuse(), so a cached evaluation goes
+      // stale the moment a fusion absorbs anything, and asking a stale one
+      // about an operand it has never seen throws out of
+      // indexing_users_.at(producer). Rebuilding is O(fusion size) on a path
+      // that is already memoised by CanFuseCached().
+      FusionNodeIndexingEvaluation evaluation(consumer);
+      if (evaluation.CodeDuplicationTooHigh(producer)) {
         return FusionDecision::Forbid("Code duplication too high");
       }
     }
@@ -426,12 +449,6 @@ class CpuPriorityFusionQueue : public PriorityFusionQueueBase {
   const AliasInfo* alias_info_;
   bool may_duplicate_;
   const absl::flat_hash_set<const HloInstruction*>* instructions_to_skip_;
-
-  // Tracks how many times each instruction inside a fusion is indexed with a
-  // different index vector, i.e. how much code a further fusion would
-  // duplicate.
-  absl::flat_hash_map<const HloInstruction*, FusionNodeIndexingEvaluation>
-      fusion_node_evaluations_;
 };
 
 }  // namespace

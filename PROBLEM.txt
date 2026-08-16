@@ -1,13 +1,12 @@
 ================================================================================
 PROBLEM.txt — Adopt XLA:GPU's PriorityFusion mechanism for XLA:CPU
 ================================================================================
-STATUS:    P4 COMPLETE. xla/backends/cpu/transforms/cpu_priority_fusion.{h,cc}
-           exists with 14 passing tests, is registered in cpu_compiler.cc, and
-           is OFF unless
-           --xla_backend_extra_options=xla_cpu_priority_fusion=true.
-           Every veto from section 4 is ported; see D18 for the tick list.
-           NEXT ACTION: P5-a — run the CPU suite with the flag ON and triage.
-           Then P5-b (benchmark sweep) and P5-c (tuning loop).
+STATUS:    P5-a COMPLETE. CPU suite with the flag ON is 260 pass / 11 fail,
+           i.e. exactly the D21 pre-existing baseline. Two real bugs found and
+           fixed (D22, D23), both with regression tests; 16 tests in
+           cpu_priority_fusion_test. No test was modified.
+           NEXT ACTION: P5-b — benchmark sweep, flag ON vs OFF, 7 reps on the
+           fast set (threshold 1.7% geomean). Then P5-c tuning.
 UPDATED:   2026-08-16
 BRANCH:    pf-cpu
 BASE SHA:  75216e7027
@@ -638,6 +637,42 @@ explained before it is accepted.
             the P2 gate, when the GPU subclass is real and the count is known
             to be final rather than predicted. If P2 needs even one hook that
             mutates queue state, fall back to D8 option (a).
+2026-08-16  D22: FIRST P5-a BUG -- a ported veto that is order-dependent.
+            CpuInstructionFusion refuses a producer that is already a fusion
+            ("Not fusing: producer is itself a fusion node", and in practice
+            CanBeLoopFused() is false for kFusion so the refusal happens even
+            earlier). That is nearly free there because InstructionFusion walks
+            the post-order IN REVERSE: consumers are processed before their
+            producers and absorb them while they are still plain instructions,
+            so a producer that is already a fusion is a rare corner.
+            PriorityFusion dequeues by benefit, so a producer very often
+            becomes a fusion BEFORE its consumer is considered, and the veto
+            then permanently blocks the merge. On the hlo_spec_test softmax HLO
+            the old pass emits ONE fusion and the new pass emitted FOUR, each
+            materializing a 4 MB intermediate.
+            FIX: IsMergeableLoopFusion() -- a kLoop fusion producer is
+            acceptable; kOutput (dot+add) and custom fusions are still refused.
+            LESSON, worth generalising: a veto ported from a pass with a
+            different traversal order has to be re-justified, not just copied.
+            The first attempt at this fix was WRONG -- it relaxed the later
+            "producer is itself a fusion" check, which is unreachable because
+            CanBeLoopFused() rejects kFusion first. Found by running with
+            TF_CPP_VMODULE=priority_fusion_base=10 and reading the actual
+            rejection reason instead of assuming which check fired.
+2026-08-16  D23: SECOND P5-a BUG, exposed by fixing D22. Caching a
+            FusionNodeIndexingEvaluation per fusion crashes:
+            EvaluateEmittedInstructions() does indexing_users_.at(producer),
+            and a cached evaluation goes stale the moment its fusion absorbs
+            anything, so it gets asked about an operand it has never seen.
+            CpuInstructionFusion can cache it only because it owns
+            FuseInstruction() and resyncs there on every fuse
+            (RemoveFusionOperand + UpdateEvaluationCache); under
+            PriorityFusionBase the HLO surgery is in the base and there is no
+            such hook. FIX: build the evaluation fresh on each use. It is a
+            compile-time heuristic (b/119692968) and the path is already
+            memoised by CanFuseCached(), so correctness beats the microseconds
+            -- but WATCH COMPILE TIME in P5-b, since compile time is the
+            tiebreaker metric.
 2026-08-16  D21: PRE-EXISTING TEST FAILURES ON THIS BOX. Baseline for
             //xla/backends/cpu/... + //xla/service/cpu/... is
             260 pass / 11 fail. All 11 fail identically with the code stashed,
@@ -819,6 +854,14 @@ explained before it is accepted.
             GATE: CPU suite with the flag OFF is 260 pass / 11 fail, and all
             11 failures are pre-existing and unrelated -- see D21, which P5-a
             must diff against.
+            Commit 72d2e9e990.
+2026-08-16  P5-a DONE. Flag-ON CPU suite: 260 pass / 11 fail == the D21
+            baseline exactly, so zero new failures. Triage produced two REAL
+            BUGS (category (i)), no overfit tests (ii) and no missing vetoes
+            (iii): D22 (fusion-producer veto is traversal-order dependent) and
+            D23 (stale FusionNodeIndexingEvaluation cache crash). Both have
+            regression tests. No existing test was modified, so R3 holds
+            without needing the overfit-test escape hatch at all.
 
 BASELINE NUMBERS (P0-c, 2026-08-16, unpinned, 7 reps, median)
   Recorded in pf_results/baseline-a and pf_results/baseline-b. Noise floor

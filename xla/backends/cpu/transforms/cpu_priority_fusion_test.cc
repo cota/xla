@@ -291,6 +291,58 @@ TEST_F(CpuPriorityFusionTest, FusesAReductionEpilogue) {
   EXPECT_EQ(Root()->opcode(), HloOpcode::kFusion);
 }
 
+// Regression test for the first bug P5-a found. CpuInstructionFusion refuses a
+// producer that is already a fusion, which is nearly free there because it
+// walks the post-order in reverse and absorbs producers while they are still
+// plain instructions. Priority order is different: producers routinely become
+// fusions first. Porting that veto verbatim turned this graph into four
+// separate kernels, each materializing a full 4 MB intermediate.
+TEST_F(CpuPriorityFusionTest, MergesProducerFusionsIntoOneKernel) {
+  TF_ASSERT_OK_AND_ASSIGN(bool changed, Run(R"(
+    HloModule m
+    ENTRY e {
+      param_1 = bf16[128,32,256]{2,1,0} parameter(1)
+      convert = f32[128,32,256]{2,1,0} convert(param_1)
+      bitcast_1 = f32[128,1,32,32,8]{4,3,2,0,1} reshape(convert)
+      copy_1 = f32[128,1,32,32,8]{4,3,2,1,0} copy(bitcast_1)
+      transpose = f32[128,1,8,32,32]{2,3,4,1,0} transpose(copy_1),
+          dimensions={0,1,4,3,2}
+      copy_2 = f32[128,1,8,32,32]{4,3,2,1,0} copy(transpose)
+      param_0 = f32[128,1,8,32]{3,2,1,0} parameter(0)
+      bitcast_2 = f32[128,8,32]{2,1,0} reshape(param_0)
+      bcast = f32[128,1,8,32,32]{4,3,2,1,0} broadcast(bitcast_2),
+          dimensions={0,2,3}
+      sub = f32[128,1,8,32,32]{4,3,2,1,0} subtract(copy_2, bcast)
+      ROOT ex = f32[128,1,8,32,32]{4,3,2,1,0} exponential(sub)
+    })"));
+  ASSERT_TRUE(changed);
+  EXPECT_EQ(CountFusions(), 1)
+      << "the whole chain must end up in a single loop fusion, not a chain of "
+         "kernels each writing out a full intermediate";
+  EXPECT_EQ(Root()->opcode(), HloOpcode::kFusion);
+}
+
+// Regression test for the second bug P5-a found. A FusionNodeIndexingEvaluation
+// cached across fusion steps goes stale as soon as the fusion absorbs anything,
+// and asking a stale one about an operand it has never seen throws out of
+// indexing_users_.at(). This graph fuses repeatedly into the same consumer,
+// which is what triggered it.
+TEST_F(CpuPriorityFusionTest, RepeatedFusionIntoOneConsumerDoesNotCrash) {
+  TF_ASSERT_OK_AND_ASSIGN(bool changed, Run(R"(
+    HloModule m
+    ENTRY e {
+      p0 = f32[256,256] parameter(0)
+      p1 = f32[256,256] parameter(1)
+      t = f32[256,256] transpose(p0), dimensions={1,0}
+      a = f32[256,256] add(t, p1)
+      b = f32[256,256] multiply(a, p1)
+      c = f32[256,256] subtract(b, t)
+      d = f32[256,256] maximum(c, a)
+      ROOT r = f32[256,256] negate(d)
+    })"));
+  EXPECT_TRUE(changed);
+}
+
 TEST_F(CpuPriorityFusionTest, IsIdempotent) {
   constexpr absl::string_view kHlo = R"(
     HloModule m
