@@ -2510,6 +2510,7 @@ cc_library(
         "//xla/hlo/ir:hlo",
         "//xla/hlo/ir:hlo_instruction_utils",
         "//xla/hlo/pass:hlo_pass",
+        "//xla/hlo/transforms:priority_fusion_base",
         "//xla/hlo/utils:hlo_traversal",
         "//xla/service:dump",
         "//xla/service:hlo_cost_analysis",

@@ -1,11 +1,13 @@
 ================================================================================
 PROBLEM.txt — Adopt XLA:GPU's PriorityFusion mechanism for XLA:CPU
 ================================================================================
-STATUS:    P1 COMPLETE. xla/hlo/transforms/priority_fusion_base.{h,cc} exists,
-           compiles, has no GPU includes. GPU is not yet re-pointed at it.
-           NEXT ACTION: P2 — make gpu::PriorityFusion a subclass of
-           PriorityFusionBase and gpu::PriorityFusionQueue a subclass of
-           PriorityFusionQueueBase, behaviour-preserving.
+STATUS:    P2 COMPLETE. gpu::PriorityFusion is now a subclass of
+           PriorityFusionBase; priority_fusion.cc is 1412 -> 942 lines.
+           priority_fusion_test (39 cases) and softmax_rewriter_triton_test
+           both pass. Kill criteria re-checked at the real hook count: D14.
+           NEXT ACTION: P3 — the CPU cost model
+           (xla/backends/cpu/model/cpu_hlo_cost_analysis + cpu_performance_model),
+           with every constant a named, flag-overridable field (D4).
 UPDATED:   2026-08-16
 BRANCH:    pf-cpu
 BASE SHA:  75216e7027
@@ -636,6 +638,27 @@ explained before it is accepted.
             the P2 gate, when the GPU subclass is real and the count is known
             to be final rather than predicted. If P2 needs even one hook that
             mutates queue state, fall back to D8 option (a).
+2026-08-16  D13: P2 found a real bug in the D10 plan, via the GPU test.
+            HloInstruction::unique_id() CHECK-fails once the instruction has
+            been detached from its computation (parent_ == nullptr), which is
+            exactly the state a consumer is in after Fuse() replaces it. So
+            InvalidateBackendCaches() cannot read the id back off the
+            instruction; RunImpl snapshots the producer's and consumers' ids
+            before fusing and passes them down through
+            InvalidateCaches(instruction, unique_id). This is why the original
+            GPU code captured pre_fusion ids, which D10 had wrongly written off
+            as defensive. The lesson generalises: an instruction handed to a
+            post-fusion callback is dereferenceable but NOT attached.
+2026-08-16  D14: KILL-CRITERIA RE-CHECK at the P2 gate, with the GPU subclass
+            real rather than predicted. Final count: 12 queue virtuals + 4 pass
+            virtuals = 16, i.e. unchanged from the P1 prediction (D11) — the
+            abstraction did not need to grow to absorb a real backend. Every
+            qualitative tripwire is still green; in particular no hook mutates
+            queue state, and the one signature that changed in P2 (D13) added a
+            value parameter, not queue access. Evidence it pays for itself:
+            priority_fusion.cc 1412 -> 942 lines with all 39 GPU tests passing.
+            DECISION: keep the shared base. Do not re-litigate at P4 unless CPU
+            needs a NEW hook; if it does, that is the signal to reconsider.
 2026-08-16  D12: R1 note. priority_fusion_base has no GPU/CUDA/ROCm/Triton
             includes (verified by grep). Its bazel closure does reach
             //xla/service/gpu:backend_configs_cc and
@@ -671,6 +694,16 @@ explained before it is accepted.
             R1 verification: D12. Nothing else changed, so R2 is trivially
             satisfied; ran //xla/backends/gpu/transforms:priority_fusion_test
             anyway — PASSED.
+            Commit dd73cc9663.
+2026-08-16  P2 DONE. gpu::PriorityFusion re-pointed at the base.
+            priority_fusion.cc 1412 -> 942 lines; priority_fusion.h 137 -> 118.
+            R2 gate: //xla/backends/gpu/transforms:priority_fusion_test (39
+            cases) PASSES, and so does softmax_rewriter_triton_test, the only
+            other non-hardware-tagged test that reaches this pass (swept per
+            P0-b). //xla/service/gpu:fusion_pipeline, :gpu_compiler and
+            //xla/backends/gpu/autotuner:fission_backend all still build.
+            One real bug found and fixed along the way: D13. Kill criteria
+            re-checked: D14 — keeping the base.
 
 BASELINE NUMBERS (P0-c, 2026-08-16, unpinned, 7 reps, median)
   Recorded in pf_results/baseline-a and pf_results/baseline-b. Noise floor

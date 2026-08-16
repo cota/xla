@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
@@ -27,7 +28,8 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
-#include "xla/hlo/pass/hlo_pass_interface.h"
+#include "xla/hlo/transforms/priority_fusion_base.h"
+#include "xla/service/gpu/fusion_deduplication_cache.h"
 #include "xla/service/gpu/fusion_process_dump.pb.h"
 #include "xla/service/gpu/model/fusion_analysis_cache.h"
 #include "xla/service/gpu/model/gpu_hlo_cost_analysis.h"
@@ -40,46 +42,18 @@ limitations under the License.
 namespace xla {
 namespace gpu {
 
-// PriorityFusion is the main fusion pass for XLA:GPU. It is an HLO pass that
-// assigns a priority to each producer instruction based on the estimated
-// performance benefit of fusing it into its consumers. The benefit is
-// calculated using a performance cost model:
+// PriorityFusion is the main fusion pass for XLA:GPU. The mechanism -- price
+// every fusible producer with a cost model, keep the producers in a max
+// priority queue, fuse the best one into all of its consumers, recompute the
+// priorities of the neighbours -- lives in PriorityFusionBase; see
+// xla/hlo/transforms/priority_fusion_base.h for the full description of the
+// algorithm.
 //
-//   priority = time_unfused - time_fused
-//
-// Note: If fusing a producer into its consumers requires duplicating the
-// producer, the cost model accounts for this duplication.
-//
-// The algorithm can be summarized in the following steps:
-// 1. For each producer, call the cost model to estimate the potential benefit
-//    of fusing it with all its consumers.
-// 2. Put all producers with a positive benefit into a priority queue, ordered
-//    by benefit.
-// 3. Pop the producer with the highest priority from the queue.
-// 4. Fuse the producer with its consumers. This may result in a new fusion
-//    instruction, or merging into an existing fusion.
-// 5. Update the priorities of the operands of the fused instructions and
-//    of instructions whose consumers have changed, and update them in the
-//    priority queue.
-// 6. If the queue is not empty, go to step 3.
-//
-// Example:
-// Consider A -> B -> C, where A, B, and C are fusible operations.
-// The fusible producers are A and B.
-//
-// Priorities are computed:
-//  - P(A) = benefit of fusing A into B.
-//  - P(B) = benefit of fusing B into C.
-//
-// Assuming P(A)=10 and P(B)=5, the queue is [(A,10), (B,5)].
-//  - A is popped and fused into B, creating fusion(A+B).
-//  - The graph becomes fusion(A+B) -> C.
-//  - Priority of fusion(A+B) is computed, P(fusion(A+B))=8.
-//  - The queue becomes [(fusion(A+B),8)].
-//  - fusion(A+B) is popped and fused into C, creating fusion(A+B+C).
-//  - The queue becomes empty, and fusion terminates.
-//
-class PriorityFusion : public HloModulePass {
+// This class supplies the GPU-specific parts: what is fusible, whether a
+// producer-consumer pair can be emitted (including via Triton), what a fusion
+// is worth according to CombinedGpuPerformanceModel, Triton multi-output
+// fusion, block-level parameters, and the FusionProcessDumpProto trace.
+class PriorityFusion : public PriorityFusionBase {
  public:
   PriorityFusion(tsl::thread::ThreadPool* thread_pool,
                  const se::DeviceDescription& device,
@@ -96,25 +70,25 @@ class PriorityFusion : public HloModulePass {
   absl::string_view name() const override { return "priority-fusion"; }
 
  protected:
-  HloInstruction::FusionKind ChooseKind(const HloInstruction* producer,
-                                        const HloInstruction* consumer);
+  absl::StatusOr<std::unique_ptr<PriorityFusionQueueBase>> CreateQueue(
+      HloComputation* computation) override;
 
-  HloInstruction* Fuse(HloInstruction* producer, HloInstruction* consumer,
-                       bool use_multi_output_fusion = false);
+  HloInstruction::FusionKind ChooseKind(
+      const HloInstruction* producer, const HloInstruction* consumer) override;
+
+  // Returns the decision if the constant can be fused into the user.
+  FusionDecision CanFuseConstant(const HloInstruction* constant,
+                                 const HloInstruction* user) override;
+
+  std::vector<HloComputation*> GetFusibleComputations(
+      const HloModule& module,
+      const absl::flat_hash_set<absl::string_view>& execution_threads) override;
 
   absl::StatusOr<bool> RunImpl(
       HloModule* module,
       const absl::flat_hash_set<absl::string_view>& execution_threads) override;
 
  private:
-  // Consumes a unit of compiler fuel and returns true if we should
-  // continue with the transformation.
-  bool ConsumeFuel(HloInstruction* producer, HloInstruction* consumer);
-
-  // Returns the decision if the constant can be fused into the user.
-  FusionDecision CanFuseConstant(const HloInstruction* constant,
-                                 const HloInstruction* user);
-
   tsl::thread::ThreadPool* thread_pool_;
   se::DeviceDescription device_info_;
   const AliasInfo* alias_info_;
@@ -126,9 +100,18 @@ class PriorityFusion : public HloModulePass {
   // null, logging is disabled.
   std::unique_ptr<FusionProcessDumpProto> fusion_process_dump_;
 
+  // Feeds `fusion_process_dump_`. Null when dumping is disabled.
+  std::unique_ptr<PriorityFusionLogger> logger_;
+
   HloFusionAnalysisCache fusion_analysis_cache_;
 
   mlir::MLIRContext* mlir_context_;
+
+  // Per-module state, set up by RunImpl() before the queues are created and
+  // shared by all of them.
+  std::unique_ptr<FusionDeduplicationCache> fusion_deduplication_cache_;
+  bool triton_heroless_fusion_enabled_ = false;
+  bool use_experimental_tiling_ = false;
 };
 
 }  // namespace gpu

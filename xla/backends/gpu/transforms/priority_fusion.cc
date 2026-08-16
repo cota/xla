@@ -15,11 +15,7 @@ limitations under the License.
 
 #include "xla/backends/gpu/transforms/priority_fusion.h"
 
-#include <cstddef>
 #include <cstdint>
-#include <functional>
-#include <iterator>
-#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -33,26 +29,23 @@ limitations under the License.
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
-#include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
-#include "absl/synchronization/blocking_counter.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
-#include "llvm/ADT/STLExtras.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
-#include "xla/debug_options_flags.h"
 #include "xla/hlo/analysis/alias_info.h"
-#include "xla/hlo/analysis/hlo_dfs_reachability.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instruction_utils.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_print_options.h"
+#include "xla/hlo/transforms/priority_fusion_base.h"
 #include "xla/hlo/utils/hlo_traversal.h"
-#include "xla/map_util.h"
 #include "xla/service/dump.h"
 #include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/service/gpu/fusion_deduplication_cache.h"
@@ -70,20 +63,19 @@ limitations under the License.
 #include "xla/service/gpu/model/triton_emitter_constraints.h"
 #include "xla/service/hlo_graph_dumper.h"
 #include "xla/service/instruction_fusion.h"
-#include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/tsl/platform/logging.h"
 #include "xla/tsl/platform/threadpool.h"
-#include "xla/util.h"
-#include "xla/xla_data.pb.h"
 
 namespace xla {
 namespace gpu {
 
 namespace {
 
-// Bitcasts are fusible if they don't change the bit width.
+// Bitcasts are fusible if they don't change the bit width. Same rule as
+// PriorityFusionQueueBase::IsFusibleBitcast(), repeated here because IsFusible()
+// below is also used as a free function, outside the queue.
 bool IsFusibleBitcast(const HloInstruction& instr) {
   return instr.opcode() == HloOpcode::kBitcast &&
          hlo_instruction_utils::KeepsBitwidth(instr);
@@ -145,67 +137,67 @@ GpuBackendConfig GetTritonGpuBackendConfig(
   return gpu_backend_config;
 }
 
-// An implementation of FusionQueue that determines whether to fuse instructions
-// according to a cost model, and chooses the next fusion candidate according to
-// dynamically updated priorities. The elements in the queue are producer nodes
-// that could be fused, and the priority of a producer is the benefit in
-// performance when fusing it to all of its fusible users. We greedily pick the
-// max-benefit producer to fuse, and update the estimated benefits of the fused
-// nodes and their operands.
-class PriorityFusionQueue {
-  using Priority = absl::Duration;
-
+// Writes the pass's decisions into a FusionProcessDumpProto.
+class FusionProcessDumpLogger : public PriorityFusionLogger {
  public:
-  static absl::StatusOr<std::unique_ptr<PriorityFusionQueue>> Create(
-      HloComputation* computation,
-      const GpuHloCostAnalysis::Options& cost_analysis_options,
-      const se::DeviceDescription* device_info,
-      FusionProcessDumpProto* fusion_process_dump,
-      tsl::thread::ThreadPool* thread_pool, mlir::MLIRContext* mlir_context,
-      HloFusionAnalysisCache& fusion_analysis_cache,
-      FusionDeduplicationCache& fusion_deduplication_cache,
-      bool triton_heroless_fusion_enabled, const AliasInfo* alias_info,
-      bool use_experimental_tiling) {
-    auto cost_analysis = std::make_unique<GpuHloCostAnalysis>(
-        cost_analysis_options, *device_info);
-    VLOG(2) << "Running full HLO cost analysis for " << computation->name();
-    ABSL_RETURN_IF_ERROR(computation->Accept(cost_analysis.get()));
+  explicit FusionProcessDumpLogger(FusionProcessDumpProto* dump)
+      : dump_(dump) {}
 
-    auto queue = std::make_unique<PriorityFusionQueue>(
-        computation, std::move(cost_analysis), cost_analysis_options,
-        device_info, fusion_process_dump, thread_pool, mlir_context,
-        fusion_analysis_cache, fusion_deduplication_cache,
-        triton_heroless_fusion_enabled, alias_info, use_experimental_tiling);
+  void LogFusion(const HloInstruction& fusion, const HloInstruction& producer,
+                 const HloInstruction& consumer) override {
+    absl::MutexLock lock(mutex_);
+    auto* fusion_step = dump_->add_fusion_steps()->mutable_fusion();
 
-    std::vector<HloInstruction*> instructions;
-    for (auto* instruction : computation->MakeInstructionPostOrder()) {
-      ABSL_RETURN_IF_ERROR(queue->UpdatePerformanceModelCache(instruction));
-      if (HloPredicateIsOp<HloOpcode::kParameter>(instruction) ||
-          instruction->user_count() == 0 || !instruction->IsFusible() ||
-          HloPredicateIsOp<HloOpcode::kTuple, HloOpcode::kGetTupleElement>(
-              instruction)) {
-        continue;
-      }
-      instructions.push_back(instruction);
-    }
-
-    ABSL_RETURN_IF_ERROR(queue->ComputeAndSetPriorities(std::move(instructions)));
-
-    return queue;
+    // Explicit std::string is needed for OSS proto implementation.
+    fusion_step->set_fusion_name(std::string(fusion.name()));
+    fusion_step->set_producer_name(std::string(producer.name()));
+    fusion_step->set_consumer_name(std::string(consumer.name()));
   }
 
+  void LogProducerIneligible(const HloInstruction& producer,
+                             absl::string_view reason) override {
+    absl::MutexLock lock(mutex_);
+    auto* step = dump_->add_fusion_steps()->mutable_producer_ineligible();
+    step->set_producer_name(std::string(producer.name()));
+    step->set_reason(std::string(reason));
+  }
+
+  void LogPriorityUpdate(const HloInstruction& producer,
+                         absl::Duration time_fused,
+                         absl::Duration time_unfused) override {
+    absl::MutexLock lock(mutex_);
+    auto* step = dump_->add_fusion_steps()->mutable_update_priority();
+    step->set_producer_name(std::string(producer.name()));
+    for (auto* consumer : producer.users()) {
+      step->add_consumer_names(std::string(consumer->name()));
+    }
+    step->set_us_fused(absl::ToDoubleMicroseconds(time_fused));
+    step->set_us_unfused(absl::ToDoubleMicroseconds(time_unfused));
+  }
+
+ private:
+  FusionProcessDumpProto* dump_ ABSL_GUARDED_BY(mutex_);
+  absl::Mutex mutex_;
+};
+
+// The GPU flavour of the priority queue. Everything here is either a GPU
+// fusibility rule, a call into the GPU performance model, or Triton-specific
+// bookkeeping; the queue itself lives in PriorityFusionQueueBase.
+class PriorityFusionQueue : public PriorityFusionQueueBase {
+ public:
   PriorityFusionQueue(HloComputation* computation,
-                      std::unique_ptr<GpuHloCostAnalysis>&& cost_analysis,
+                      std::unique_ptr<GpuHloCostAnalysis> cost_analysis,
                       const GpuHloCostAnalysis::Options& cost_analysis_options,
                       const se::DeviceDescription* device_info,
-                      FusionProcessDumpProto* fusion_process_dump,
+                      PriorityFusionLogger* logger,
                       tsl::thread::ThreadPool* thread_pool,
                       mlir::MLIRContext* mlir_context,
                       HloFusionAnalysisCache& fusion_analysis_cache,
                       FusionDeduplicationCache& fusion_deduplication_cache,
                       bool triton_heroless_fusion_enabled,
                       const AliasInfo* alias_info, bool use_experimental_tiling)
-      : computation_(computation),
+      : PriorityFusionQueueBase(computation, cost_analysis.get(), thread_pool,
+                                logger),
         device_info_(device_info),
         cost_analysis_(std::move(cost_analysis)),
         combined_gpu_performance_model_(
@@ -215,122 +207,14 @@ class PriorityFusionQueue {
                 ->config()
                 .debug_options()
                 .xla_gpu_experimental_enable_same_shape_multi_output_fusion()),
-        fusion_process_dump_(fusion_process_dump),
-        thread_pool_(thread_pool),
         fusion_analysis_cache_(fusion_analysis_cache),
         fusion_deduplication_cache_(fusion_deduplication_cache),
-        fusion_info_cache_(*device_info_),
-        reachability_(HloDfsReachability::Build(computation)),
+        fusion_info_cache_(*device_info),
         triton_heroless_fusion_enabled_(triton_heroless_fusion_enabled),
-        alias_info_(alias_info) {
-    dump_fusion_visualization_ = computation->parent()
-                                     ->config()
-                                     .debug_options()
-                                     .xla_dump_fusion_visualization();
-  }
-
-  absl::Status ComputeAndSetPriorities(
-      const std::vector<HloInstruction*>& instructions) {
-    ABSL_ASSIGN_OR_RETURN(std::vector<Priority> priorities,
-                     ComputePriorities(instructions));
-
-    for (auto [instruction, priority] : llvm::zip(instructions, priorities)) {
-      auto key = std::make_pair(priority, instruction->unique_id());
-
-      // Remove instruction with the old priority from the queue.
-      auto reverse_it = reverse_map_.find(instruction);
-      if (reverse_it != reverse_map_.end()) {
-        const PriorityQueue::iterator& queue_it = reverse_it->second;
-        // Priority didn't change. Nothing to do.
-        if (key == queue_it->first) {
-          continue;
-        }
-        producer_priority_queue_.erase(queue_it);
-        reverse_map_.erase(reverse_it);
-      }
-
-      // If the priority is negative, it's not helpful to perform fusion on this
-      // instruction.
-      if (priority < absl::ZeroDuration()) {
-        if (dump_fusion_visualization_ &&
-            priority != -absl::InfiniteDuration()) {
-          RegisterFusionState(*computation_,
-                              absl::StrCat("Rejected |", instruction->name(),
-                                           "|: Negative benefit (",
-                                           absl::FormatDuration(priority), ")"),
-                              *instruction);
-        }
-        continue;
-      }
-
-      auto emplace_result = producer_priority_queue_.emplace(key, instruction);
-      reverse_map_.emplace(instruction, emplace_result.first);
-    }
-    return absl::OkStatus();
-  }
-
-  absl::StatusOr<std::vector<Priority>> ComputePriorities(
-      const std::vector<HloInstruction*>& instructions) {
-    auto schedule_or_run = [this](std::function<void()> fn) {
-      if (thread_pool_) {
-        thread_pool_->Schedule(std::move(fn));
-      } else {
-        fn();
-      }
-    };
-    absl::BlockingCounter counter(instructions.size());
-    std::vector<absl::StatusOr<Priority>> priorities_or_status(
-        instructions.size());
-
-    for (size_t i = 0; i < instructions.size(); ++i) {
-      schedule_or_run([&, i] {
-        priorities_or_status[i] = CalculateProducerPriority(instructions[i]);
-        counter.DecrementCount();
-      });
-    }
-    counter.Wait();
-
-    std::vector<Priority> priorities(instructions.size());
-    for (size_t i = 0; i < instructions.size(); ++i) {
-      ABSL_ASSIGN_OR_RETURN(priorities[i], priorities_or_status[i]);
-    }
-    return priorities;
-  }
-
-  // Gets the next pair of (producer, consumers) from the queue for fusion.
-  // Returns true if there is the next producer to fuse, otherwise false. Stores
-  // the producer and consumers in `current_producer_` and `current_consumers_`.
-  bool DequeueNextProducer() {
-    current_producer_ = nullptr;
-    current_consumers_.clear();
-
-    while (!producer_priority_queue_.empty() && current_consumers_.empty()) {
-      auto next_it = std::prev(producer_priority_queue_.end());
-
-      current_producer_ = next_it->second;
-      producer_priority_queue_.erase(next_it);
-      reverse_map_.erase(current_producer_);
-
-      current_consumers_ = current_producer_->users();
-      auto preferred_consumer = GetPreferredConsumer(current_producer_);
-      if (preferred_consumer) {
-        current_consumers_ = {*preferred_consumer};
-      }
-
-      if (IsFusibleBitcast(*current_producer_)) {
-        // We don't check if bitcasts can be fused with all consumers, so we
-        // have to do it here.
-        llvm::erase_if(current_consumers_, [&](HloInstruction* consumer) {
-          return !CanFuseCached(current_producer_, consumer);
-        });
-      }
-    }
-
-    return !current_consumers_.empty();
-  }
+        alias_info_(alias_info) {}
 
   std::optional<HloInstruction*> GetPreferredConsumer(
-      HloInstruction* producer) {
+      HloInstruction* producer) override {
     absl::MutexLock lock(preferred_consumer_mutex_);
     auto it = preferred_consumer_.find(producer);
     if (it == preferred_consumer_.end()) {
@@ -339,7 +223,82 @@ class PriorityFusionQueue {
     return it->second;
   }
 
-  absl::Status UpdatePerformanceModelCache(HloInstruction* producer) {
+  void OnFusingInstruction(HloInstruction* fusion,
+                           HloInstruction* original_producer,
+                           HloInstruction* original_consumer,
+                           int64_t original_consumer_operand_index,
+                           int64_t original_consumer_unique_id,
+                           bool use_multi_output_fusion) override {
+    // If the cost model found a tiling for this producer-consumer pair, the
+    // fusion is a Triton fusion and carries the block-level parameters.
+    auto block_config_it = block_level_parameters_map_.find(original_consumer);
+    if (block_config_it != block_level_parameters_map_.end()) {
+      CHECK_OK(fusion->set_backend_config(
+          GetTritonGpuBackendConfig(block_config_it->second)));
+      fusion->set_fusion_kind(HloInstruction::FusionKind::kCustom);
+    }
+
+    {
+      absl::MutexLock lock(fusion_deduplication_cache_mutex_);
+      fusion_deduplication_cache_.UpdateFusedInstructionId(
+          fusion, original_producer, original_consumer,
+          original_consumer_operand_index, use_multi_output_fusion);
+    }
+
+    PriorityFusionQueueBase::OnFusingInstruction(
+        fusion, original_producer, original_consumer,
+        original_consumer_operand_index, original_consumer_unique_id,
+        use_multi_output_fusion);
+
+    if (fusion == original_consumer) {
+      // We need to check again whether we can use `original_consumer` as a
+      // producer for a ProducerConsumer multi-output fusion.
+      absl::MutexLock lock(preferred_consumer_mutex_);
+      preferred_consumer_.erase(original_consumer);
+    } else {
+      fusion_analysis_cache_.Invalidate(original_consumer_unique_id);
+    }
+
+    // We may need to reset `preferred_consumer_` for the fusion's operands, as
+    // we don't know yet whether that fusion would still be valid.
+    absl::MutexLock lock(preferred_consumer_mutex_);
+    for (HloInstruction* operand : fusion->operands()) {
+      auto it = preferred_consumer_.find(operand);
+      if (it != preferred_consumer_.end() && it->second == original_consumer) {
+        preferred_consumer_.erase(it);
+      }
+    }
+    // TODO(b/390559452): For multi-output fusion, we would also need to update
+    // the priorities of the other consumers of `producer` with which we did not
+    // fuse. For now, as we only allow multi-output fusion if there is just a
+    // single fusible consumer, this is not needed.
+  }
+
+  void RemoveInstruction(HloInstruction* instruction) override {
+    bool was_queued = GetCurrentPriority(instruction).has_value();
+    PriorityFusionQueueBase::RemoveInstruction(instruction);
+    if (was_queued) {
+      absl::MutexLock lock(preferred_consumer_mutex_);
+      preferred_consumer_.erase(instruction);
+    }
+  }
+
+  void PrepareForPriorityUpdate() override {
+    operands_to_removed_consumers_runtimes_.clear();
+    ComputeRuntimesOfRemovedConsumers();
+  }
+
+ protected:
+  void OnProducerDequeued() override {
+    block_level_parameters_map_ = GetCurrentBlockLevelParametersMap(
+        GetPreferredConsumer(current_producer()).has_value());
+  }
+
+  bool IsFusible(const HloInstruction& instr) override {
+    return gpu::IsFusible(instr);
+  }
+
+  absl::Status PrimeCostModel(HloInstruction* producer) override {
     if (!IsFusible(*producer)) {
       return absl::OkStatus();
     }
@@ -351,242 +310,31 @@ class PriorityFusionQueue {
         .status();
   }
 
-  // Update priorities of all affected ops.
-  absl::Status UpdatePriorities() {
-    // Revisit costs of all updated ops. It's important to update cost analysis
-    // before recalculating priorities.
-    for (auto instruction : to_update_priority_) {
-      ABSL_RETURN_IF_ERROR(cost_analysis_->RevisitInstruction(instruction));
-    }
-    for (auto producer : to_update_priority_) {
-      ABSL_RETURN_IF_ERROR(UpdatePerformanceModelCache(producer));
-    }
-
-    ABSL_RETURN_IF_ERROR(ComputeAndSetPriorities(std::vector<HloInstruction*>{
-        to_update_priority_.begin(), to_update_priority_.end()}));
-
-    to_update_priority_.clear();
-    operands_to_new_consumers_.clear();
-    operands_to_removed_consumers_runtimes_.clear();
-    return absl::OkStatus();
-  }
-
-  // Prepares producer and consumer instruction to be fused. Invalidates caches
-  // and writes logs.
-  void PreFusion(HloInstruction* producer, HloInstruction* consumer) {
-    if (dump_fusion_visualization_) {
-      RegisterFusionState(
-          *computation_,
-          absl::StrCat("About to fuse |", producer->name(), "| into |",
-                       consumer->name(), "| inside PriorityFusion"),
-          *consumer, producer);
-    }
-  }
-
-  // Invalidates all cached value related to this instruction. Called before the
-  // instruction is fused. The instruction can be either producer or consumer.
-  void InvalidateCaches(HloInstruction* instruction) {
-    can_fuse_cache_.erase(instruction);
-    for (const HloInstruction* operand : instruction->operands()) {
-      auto it = can_fuse_cache_.find(operand);
-      if (it != can_fuse_cache_.end()) {
-        it->second.erase(instruction);
-      }
-    }
-
+  void InvalidateBackendCaches(HloInstruction* instruction,
+                               int64_t unique_id) override {
     combined_gpu_performance_model_.Invalidate(*instruction);
     fusion_info_cache_.Invalidate(instruction);
+    fusion_analysis_cache_.Invalidate(unique_id);
   }
 
-  void UpdateRuntimes(
-      GpuPerformanceModel::RunTimes& runtimes, const HloInstruction* consumer,
-      const absl::flat_hash_map<const HloInstruction*, absl::Duration>&
-          original_consumers) {
-    auto it = original_consumers.find(consumer);
-    if (it != original_consumers.end()) {
-      runtimes.time_fused += it->second;
-      auto consumer_cache_result =
-          combined_gpu_performance_model_.GetCache().Get(*consumer);
-      CHECK(consumer_cache_result.has_value());
-      runtimes.time_unfused += (*consumer_cache_result).exec_time;
+  absl::StatusOr<Priority> EstimateBenefit(
+      HloInstruction* producer,
+      absl::Span<HloInstruction* const> consumers) override {
+    ABSL_ASSIGN_OR_RETURN(CombinedGpuPerformanceModel::RunTimes run_times,
+                          combined_gpu_performance_model_.EstimateRunTimes(
+                              producer, cost_analysis_.get(), consumers));
+    if (logger() != nullptr) {
+      logger()->LogPriorityUpdate(*producer, run_times.time_fused,
+                                  run_times.time_unfused);
     }
+    return run_times.time_unfused - run_times.time_fused;
   }
 
-  // Prepare for incremental updates
-  void ComputeRuntimesOfRemovedConsumers() {
-    for (const auto& pair : operands_to_new_consumers_) {
-      auto operand = pair.first;
-      // Checks if this producer's priority was calculated before. If so, we can
-      // do incremental update here.
-      if (!reverse_map_.contains(operand)) {
-        continue;
-      }
-      // Get all of this producer's original consumers. Bitcast/constant have
-      // priority calculated but they don't have cache entries.
-      if (!combined_gpu_performance_model_.GetCache().ContainsConsumers(
-              *operand)) {
-        continue;
-      }
-      const auto& original_consumers =
-          combined_gpu_performance_model_.GetCache().GetAllConsumers(*operand);
-      GpuPerformanceModel::RunTimes runtimes;
-      for (auto consumer : current_consumers()) {
-        UpdateRuntimes(runtimes, consumer, original_consumers);
-      }
-      UpdateRuntimes(runtimes, current_producer(), original_consumers);
-      auto operand_cache_result =
-          combined_gpu_performance_model_.GetCache().Get(*operand);
-      runtimes.time_unfused += (*operand_cache_result).exec_time +
-                               GpuPerformanceModel::kKernelLaunchOverhead;
-      operands_to_removed_consumers_runtimes_.emplace(operand, runtimes);
-    }
-  }
-
-  // Updates data for the new fusion instruction and its users and operands.
-  // Both `original_producer` and `original_consumer` could have been removed
-  // already from the computation, waiting for deletion. We can still
-  // dereference them though.
-  void OnFusingInstruction(HloInstruction* fusion,
-                           HloInstruction* original_producer,
-                           HloInstruction* original_consumer,
-                           int64_t original_consumer_operand_index,
-                           int64_t original_consumer_unique_id) {
-    bool creates_multi_output_fusion = false;
-    {
-      absl::MutexLock lock(preferred_consumer_mutex_);
-      creates_multi_output_fusion =
-          preferred_consumer_.contains(original_producer);
-    }
-    {
-      absl::MutexLock lock(fusion_deduplication_cache_mutex_);
-      fusion_deduplication_cache_.UpdateFusedInstructionId(
-          fusion, original_producer, original_consumer,
-          original_consumer_operand_index, creates_multi_output_fusion);
-    }
-
-    if (fusion_process_dump_) {
-      auto* fusion_step =
-          fusion_process_dump_->add_fusion_steps()->mutable_fusion();
-
-      // Explicit std::string is needed for OSS proto implementation.
-      fusion_step->set_fusion_name(fusion->name());
-      fusion_step->set_producer_name(original_producer->name());
-      fusion_step->set_consumer_name(original_consumer->name());
-    }
-
-    if (dump_fusion_visualization_) {
-      RegisterFusionState(
-          *computation_,
-          absl::StrCat("Fused |", original_producer->name(), "| into |",
-                       fusion->name(), "| inside PriorityFusion"),
-          *fusion);
-    }
-
-    if (fusion == original_consumer) {
-      // We need to check again whether we can use `original_consumer` as a
-      // producer for a ProducerConsumer multi-output fusion.
-      absl::MutexLock lock(preferred_consumer_mutex_);
-      preferred_consumer_.erase(original_consumer);
-    } else {
-      // The original consumer was replaced with the fusion, but it's pointer
-      // can still be referenced somewhere, for example, in to_update_priority_.
-      // Priority recomputation is called before DCE. Remove all references to
-      // the original consumer here.
-      reachability_->OnInstructionReplaced(/*previous=*/original_consumer,
-                                           /*now=*/fusion);
-      RemoveInstruction(original_consumer);
-      fusion_analysis_cache_.Invalidate(original_consumer_unique_id);
-    }
-    if (creates_multi_output_fusion) {
-      // After a multi-output fusion was created, we need to rebuild the
-      // HloDfsReachability data structure.
-      reachability_ = HloDfsReachability::Build(computation_);
-    }
-
-    // Collect the instructions whose priorities need to be updated.
-    for (HloInstruction* operand : fusion->operands()) {
-      if (operand == original_producer ||
-          HloPredicateIsOp<HloOpcode::kConstant, HloOpcode::kGetTupleElement>(
-              operand)) {
-        continue;
-      }
-      // Need to consider only instructions that are fusible, e.g., rng with
-      // greater than one user is not fusible.
-      if (!operand->IsFusible()) {
-        continue;
-      }
-
-      to_update_priority_.insert(operand);
-      // Update the consumers of this operand that we care about,
-      // so we can do incremental update of the operand.
-      operands_to_new_consumers_[operand].push_back(fusion);
-
-      // We may need to reset `preferred_consumer_`, as we don't know yet
-      // whether that fusion would still be valid.
-      absl::MutexLock lock(preferred_consumer_mutex_);
-      auto it = preferred_consumer_.find(operand);
-      if (it != preferred_consumer_.end() && it->second == original_consumer) {
-        preferred_consumer_.erase(it);
-      }
-    }
-    // TODO(b/390559452): For multi-output fusion, we would also need to update
-    // the priorities of the other consumers of `producer` with which we did not
-    // fuse. For now, as we only allow multi-output fusion if there is just a
-    // single fusible consumer, this is not needed.
-    to_update_priority_.insert(fusion);
-  }
-
-  // Removes data for the instruction.
-  void RemoveInstruction(HloInstruction* instruction) {
-    to_update_priority_.erase(instruction);
-
-    auto reverse_it = reverse_map_.find(instruction);
-    if (reverse_it == reverse_map_.end()) {
-      return;
-    }
-    producer_priority_queue_.erase(reverse_it->second);
-    reverse_map_.erase(reverse_it);
-    absl::MutexLock lock(preferred_consumer_mutex_);
-    preferred_consumer_.erase(instruction);
-  }
-
-  // Returns a map from consumer to BlockLevelParameters. This is used to
-  // determine if a producer-consumer fusion is a Triton fusion.
-  absl::flat_hash_map<const HloInstruction*, BlockLevelParameters>
-  GetCurrentBlockLevelParametersMap(bool use_multi_output_fusion) {
-    absl::flat_hash_map<const HloInstruction*, BlockLevelParameters> result;
-
-    for (const HloInstruction* consumer : current_consumers()) {
-      FusionDeduplicationCache::FusionId id;
-      {
-        absl::MutexLock lock(fusion_deduplication_cache_mutex_);
-        id = fusion_deduplication_cache_.GetFusionId(
-            current_producer(), consumer, use_multi_output_fusion);
-      }
-
-      absl::MutexLock lock(tiled_run_time_data_cache_mutex_);
-      auto tiled_rt_data_it = tiled_run_time_data_cache_.find(id);
-      if (tiled_rt_data_it != tiled_run_time_data_cache_.end()) {
-        if (const auto* tiled_rt_data =
-                std::get_if<TiledRunTimeData>(&tiled_rt_data_it->second)) {
-          result.insert({consumer, tiled_rt_data->block_level_parameters});
-        }
-      }
-    }
-
-    return result;
-  }
-
-  HloInstruction* current_producer() { return current_producer_; }
-
-  const std::vector<HloInstruction*>& current_consumers() {
-    return current_consumers_;
-  }
-
- private:
   // Returns the priority of the producer based on its current operands and
-  // users.
-  absl::StatusOr<Priority> CalculateProducerPriority(HloInstruction* producer) {
+  // users. On top of the generic policy this adds the Triton multi-output
+  // fusion fallback and the incremental priority update.
+  absl::StatusOr<Priority> CalculateProducerPriority(
+      HloInstruction* producer) override {
     // First cleanup any potentially remaining preferred consumer. We will
     // recompute it here.
     {
@@ -613,70 +361,167 @@ class PriorityFusionQueue {
       if (CanFuseTritonMultiOutputWithSingleUser(producer,
                                                  possible_consumers)) {
         ABSL_ASSIGN_OR_RETURN(CombinedGpuPerformanceModel::RunTimes run_times,
-                         combined_gpu_performance_model_.EstimateRunTimes(
-                             producer, cost_analysis_.get(),
-                             /*fused_consumers=*/possible_consumers));
+                              combined_gpu_performance_model_.EstimateRunTimes(
+                                  producer, cost_analysis_.get(),
+                                  /*fused_consumers=*/possible_consumers));
         absl::MutexLock lock(preferred_consumer_mutex_);
         preferred_consumer_[producer] = possible_consumers[0];
         return run_times.time_unfused - run_times.time_fused;
       }
       // Don't fuse if we can't fuse in all users.
-      if (fusion_process_dump_) {
-        absl::MutexLock lock(fusion_process_dump_mutex_);
-        auto* step = fusion_process_dump_->add_fusion_steps()
-                         ->mutable_producer_ineligible();
-        step->set_producer_name(producer->name());
-        step->set_reason(fusion_decision.Explain());
-      }
-      if (dump_fusion_visualization_) {
-        RegisterFusionState(*computation_,
-                            absl::StrCat("Ineligible |", producer->name(),
-                                         "|: ", fusion_decision.Explain()),
-                            *producer);
-      }
+      LogProducerIneligible(producer, fusion_decision);
       return -absl::InfiniteDuration();
     }
 
     auto removed_consumers_runtime_it =
         operands_to_removed_consumers_runtimes_.find(producer);
-    bool is_incremental_update = removed_consumers_runtime_it !=
-                                 operands_to_removed_consumers_runtimes_.end();
-    absl::Span<HloInstruction* const> fused_consumers =
-        is_incremental_update
-            ? operands_to_new_consumers_.find(producer)->second
-            : absl::MakeConstSpan(producer->users());
-    // Note that `gpu_performance_model_cache_` may contain a runtime estimate
-    // from the Triton cost model.
-    ABSL_ASSIGN_OR_RETURN(CombinedGpuPerformanceModel::RunTimes run_times,
-                     combined_gpu_performance_model_.EstimateRunTimes(
-                         producer, cost_analysis_.get(), fused_consumers));
-    Priority current_priority;
-    if (is_incremental_update) {
-      // subtract the runtimes of removed consumers
-      const GpuPerformanceModel::RunTimes& removed_consumers_runtime =
-          removed_consumers_runtime_it->second;
-      run_times.time_unfused -= removed_consumers_runtime.time_unfused;
-      run_times.time_fused -= removed_consumers_runtime.time_fused;
-      // get the original priority
-      const PriorityQueue::iterator& queue_it =
-          FindOrDie(reverse_map_, producer);
-      current_priority = queue_it->first.first;
+    if (removed_consumers_runtime_it ==
+        operands_to_removed_consumers_runtimes_.end()) {
+      // Note that the performance model cache may contain a runtime estimate
+      // from the Triton cost model.
+      return EstimateBenefit(producer, producer->users());
     }
 
-    if (fusion_process_dump_) {
-      absl::MutexLock lock(fusion_process_dump_mutex_);
-      auto* step =
-          fusion_process_dump_->add_fusion_steps()->mutable_update_priority();
-      step->set_producer_name(producer->name());
-      for (auto* consumer : producer->users()) {
-        step->add_consumer_names(std::string(consumer->name()));
-      }
-      step->set_us_fused(absl::ToDoubleMicroseconds(run_times.time_fused));
-      step->set_us_unfused(absl::ToDoubleMicroseconds(run_times.time_unfused));
+    // Incremental update: price only the consumers the producer has gained
+    // since the last update and subtract what the consumers it lost were
+    // worth, instead of repricing the whole neighbourhood.
+    ABSL_ASSIGN_OR_RETURN(
+        CombinedGpuPerformanceModel::RunTimes run_times,
+        combined_gpu_performance_model_.EstimateRunTimes(
+            producer, cost_analysis_.get(), NewConsumersOf(producer)));
+    const GpuPerformanceModel::RunTimes& removed_consumers_runtime =
+        removed_consumers_runtime_it->second;
+    run_times.time_unfused -= removed_consumers_runtime.time_unfused;
+    run_times.time_fused -= removed_consumers_runtime.time_fused;
+
+    std::optional<Priority> current_priority = GetCurrentPriority(producer);
+    CHECK(current_priority.has_value())
+        << "An incremental update requires a previously computed priority.";
+
+    if (logger() != nullptr) {
+      logger()->LogPriorityUpdate(*producer, run_times.time_fused,
+                                  run_times.time_unfused);
     }
-    return current_priority + run_times.time_unfused - run_times.time_fused;
+    return *current_priority + run_times.time_unfused - run_times.time_fused;
   }
 
+  FusionDecision CanFuse(HloInstruction* producer,
+                         HloInstruction* consumer) override {
+    // Don't fuse across a root instruction. There are situations when a root
+    // instruction is not the last in the computation. Instructions after the
+    // root are not necessary dead. They can be inputs to instructions with side
+    // effects, like outfeed.
+    if (producer == producer->parent()->root_instruction()) {
+      return FusionDecision::Forbid(
+          "not fusing into the output of the root instruction");
+    }
+
+    if (!IsFusible(*producer)) {
+      return FusionDecision::Forbid("the producer is not fusible");
+    }
+
+    if (!IsFusible(*consumer)) {
+      return FusionDecision::Forbid("the consumer is not fusible");
+    }
+
+    // Fusing with Triton is our preferred choice. If the producer-consumer
+    // fusion is supported by Triton and all necessary flags are enabled, the
+    // result will be a Triton fusion. If either `producer` or `consumer` is
+    // already a Triton fusion, we can fuse only if the result will also be a
+    // Triton fusion.
+    //
+    // Otherwise, we'll check if the fusion is supported by the emitter.
+    FusionDecision can_fuse_triton = CanFuseTriton(producer, consumer);
+    if (IsGenericTritonFusion(*producer) || IsGenericTritonFusion(*consumer) ||
+        can_fuse_triton) {
+      return can_fuse_triton;
+    }
+
+    if (dump_fusion_visualization()) {
+      RegisterFusionState(
+          *computation(),
+          absl::StrCat("Cannot fuse producer |", producer->name(),
+                       "| with consumer |", consumer->name(),
+                       "| using Triton (will try fallback): ",
+                       can_fuse_triton.Explain()),
+          *consumer, producer);
+    }
+
+    if (IsFusibleBitcast(*consumer)) {
+      return FusionDecision::Forbid(
+          "not fusing into a single bitcast as consumer");
+    }
+
+    // Scatter is special as it has no elemental version but is still input
+    // fusible. Block attempts to create scatter fusions we can't codegen.
+    if (auto can_fuse = CanEmitInputFusedScatter(*producer, *consumer);
+        !can_fuse) {
+      return can_fuse;
+    }
+
+    // Avoid fusing reduce into reduce. Our cost model doesn't currently
+    // understand this case due to a lack of tiling analysis.
+    // TODO(b/312200883): Remove this.
+    auto contains_significant_reduce = [&](const HloInstruction* instr) {
+      auto fusion = HloFusionAdaptor::ForInstruction(instr);
+      return HloAnyOf(*fusion, [](auto node) {
+        if (!(node.opcode() == HloOpcode::kReduce && node.shape().IsArray())) {
+          return false;
+        }
+
+        int64_t reduction_size =
+            ShapeUtil::ElementsIn(node.instruction().operand(0)->shape()) /
+            ShapeUtil::ElementsIn(node.shape());
+
+        // Small reductions are emitted using the elemental emitter anyway.
+        return reduction_size >= 16;
+      });
+    };
+    if (contains_significant_reduce(producer) &&
+        contains_significant_reduce(consumer)) {
+      return FusionDecision::Forbid(
+          "both the producer and the consumer contain a reduce");
+    }
+
+    // Avoid doing fusions into the output of an "input" fusion when it would
+    // switch it to the loop emitter. This often occurs during epilog fusion for
+    // reductions, which suffer from limited emitter support.
+    // TODO(b/312686229): Cost model should handle this.
+    const auto& analysis = fusion_analysis_cache_.Get(*producer);
+    if (analysis.emitter_fusion_kind() ==
+        HloFusionAnalysis::EmitterFusionKind::kReduction) {
+      const auto& analysis_fused =
+          fusion_analysis_cache_.Get(*producer, *consumer);
+      if (analysis_fused.emitter_fusion_kind() ==
+          HloFusionAnalysis::EmitterFusionKind::kLoop) {
+        return FusionDecision::Forbid(
+            "fusion into output of a reduce fusion would create a loop fusion");
+      }
+    }
+
+    // Avoid cases where we'd create a fusion that hit limitations in ptxas.
+    // Would be nice to model this with cost instead.
+    if (auto fits_budget = FusionFitsInBudget(
+            *consumer, *producer, *device_info_,
+            /*is_consumer_producer_fusion=*/true, &fusion_info_cache_);
+        !fits_budget) {
+      return fits_budget;
+    }
+
+    // Also check that our emitter can handle the fusion node. We currently can
+    // have exponential time/memory requirements for emitting certain fusion
+    // kernels, in which case we don't want to fuse.
+    // TODO(b/119692968): Remove this once we have fixed our fusion emitter.
+    if (cost_analysis_->ProducerConsumerMergedTooLarge(*producer, *consumer)) {
+      return FusionDecision::Forbid(
+          "the fusion would result in an overly large code duplication");
+    }
+
+    return InstructionFusion::ShouldFuseInPlaceOp(producer, consumer,
+                                                  alias_info_, std::nullopt);
+  }
+
+ private:
   FusionDecision IsTritonSupported(const HloInstruction& instruction) {
     if (IsGenericTritonFusion(instruction)) {
       return FusionDecision::Allow();
@@ -793,176 +638,18 @@ class PriorityFusionQueue {
     TiledRunTimeData tiled_run_time_data =
         std::get<TiledRunTimeData>(std::move(tiled_run_time_data_or_error));
 
-    // This is our way to pass the runtime estimate to the CalculatePriorities()
-    // function.
+    // This is our way to pass the runtime estimate to the priority
+    // calculation.
     // This is somewhat brittle as we currently don't distinguish between
     // ProducerConsumer fusion where we allow multi-output fusions to be formed,
     // and ProducerConsumer fusion where we don't allow it. Same for the
-    // `block_level_parameters_cache_` down below. Currently we only try out
+    // block-level parameters down below. Currently we only try out
     // multi-output fusion if we cannot fuse into all consumers, and it is tried
     // last, so the final cached value should be what we want.
     combined_gpu_performance_model_.GetCache().Set(
         *producer, *consumer, tiled_run_time_data.runtime_data.exec_time);
 
     return FusionDecision::Allow();
-  }
-
-  FusionDecision CanFuse(HloInstruction* producer, HloInstruction* consumer) {
-    // Don't fuse across a root instruction. There are situations when a root
-    // instruction is not the last in the computation. Instructions after the
-    // root are not necessary dead. They can be inputs to instructions with side
-    // effects, like outfeed.
-    if (producer == producer->parent()->root_instruction()) {
-      return FusionDecision::Forbid(
-          "not fusing into the output of the root instruction");
-    }
-
-    if (!IsFusible(*producer)) {
-      return FusionDecision::Forbid("the producer is not fusible");
-    }
-
-    if (!IsFusible(*consumer)) {
-      return FusionDecision::Forbid("the consumer is not fusible");
-    }
-
-    // Fusing with Triton is our preferred choice. If the producer-consumer
-    // fusion is supported by Triton and all necessary flags are enabled, the
-    // result will be a Triton fusion. If either `producer` or `consumer` is
-    // already a Triton fusion, we can fuse only if the result will also be a
-    // Triton fusion.
-    //
-    // Otherwise, we'll check if the fusion is supported by the emitter.
-    FusionDecision can_fuse_triton = CanFuseTriton(producer, consumer);
-    if (IsGenericTritonFusion(*producer) || IsGenericTritonFusion(*consumer) ||
-        can_fuse_triton) {
-      return can_fuse_triton;
-    }
-
-    if (dump_fusion_visualization_) {
-      RegisterFusionState(
-          *computation_,
-          absl::StrCat("Cannot fuse producer |", producer->name(),
-                       "| with consumer |", consumer->name(),
-                       "| using Triton (will try fallback): ",
-                       can_fuse_triton.Explain()),
-          *consumer, producer);
-    }
-
-    if (IsFusibleBitcast(*consumer)) {
-      return FusionDecision::Forbid(
-          "not fusing into a single bitcast as consumer");
-    }
-
-    // Scatter is special as it has no elemental version but is still input
-    // fusible. Block attempts to create scatter fusions we can't codegen.
-    if (auto can_fuse = CanEmitInputFusedScatter(*producer, *consumer);
-        !can_fuse) {
-      return can_fuse;
-    }
-
-    // Avoid fusing reduce into reduce. Our cost model doesn't currently
-    // understand this case due to a lack of tiling analysis.
-    // TODO(b/312200883): Remove this.
-    auto contains_significant_reduce = [&](const HloInstruction* instr) {
-      auto fusion = HloFusionAdaptor::ForInstruction(instr);
-      return HloAnyOf(*fusion, [](auto node) {
-        if (!(node.opcode() == HloOpcode::kReduce && node.shape().IsArray())) {
-          return false;
-        }
-
-        int64_t reduction_size =
-            ShapeUtil::ElementsIn(node.instruction().operand(0)->shape()) /
-            ShapeUtil::ElementsIn(node.shape());
-
-        // Small reductions are emitted using the elemental emitter anyway.
-        return reduction_size >= 16;
-      });
-    };
-    if (contains_significant_reduce(producer) &&
-        contains_significant_reduce(consumer)) {
-      return FusionDecision::Forbid(
-          "both the producer and the consumer contain a reduce");
-    }
-
-    // Avoid doing fusions into the output of an "input" fusion when it would
-    // switch it to the loop emitter. This often occurs during epilog fusion for
-    // reductions, which suffer from limited emitter support.
-    // TODO(b/312686229): Cost model should handle this.
-    const auto& analysis = fusion_analysis_cache_.Get(*producer);
-    if (analysis.emitter_fusion_kind() ==
-        HloFusionAnalysis::EmitterFusionKind::kReduction) {
-      const auto& analysis_fused =
-          fusion_analysis_cache_.Get(*producer, *consumer);
-      if (analysis_fused.emitter_fusion_kind() ==
-          HloFusionAnalysis::EmitterFusionKind::kLoop) {
-        return FusionDecision::Forbid(
-            "fusion into output of a reduce fusion would create a loop fusion");
-      }
-    }
-
-    // Avoid cases where we'd create a fusion that hit limitations in ptxas.
-    // Would be nice to model this with cost instead.
-    if (auto fits_budget = FusionFitsInBudget(
-            *consumer, *producer, *device_info_,
-            /*is_consumer_producer_fusion=*/true, &fusion_info_cache_);
-        !fits_budget) {
-      return fits_budget;
-    }
-
-    // Also check that our emitter can handle the fusion node. We currently can
-    // have exponential time/memory requirements for emitting certain fusion
-    // kernels, in which case we don't want to fuse.
-    // TODO(b/119692968): Remove this once we have fixed our fusion emitter.
-    if (cost_analysis_->ProducerConsumerMergedTooLarge(*producer, *consumer)) {
-      return FusionDecision::Forbid(
-          "the fusion would result in an overly large code duplication");
-    }
-
-    return InstructionFusion::ShouldFuseInPlaceOp(producer, consumer,
-                                                  alias_info_, std::nullopt);
-  }
-
-  FusionDecision CanFuseCached(HloInstruction* producer,
-                               HloInstruction* consumer) {
-    {
-      absl::MutexLock lock(can_fuse_cache_mutex_);
-      auto& producer_cache = can_fuse_cache_[producer];
-
-      auto it = producer_cache.find(consumer);
-      if (it != producer_cache.end()) {
-        return it->second;
-      }
-    }
-    auto fusion_decision = CanFuse(producer, consumer);
-
-    // The lock is required, because writing to a flat_hash_map is not
-    // thread-safe even for different keys. We never call this computation
-    // concurrently for the same producer, so it's guaranteed that we don't
-    // override any value.
-    {
-      absl::MutexLock lock(can_fuse_cache_mutex_);
-      can_fuse_cache_[producer].insert_or_assign(consumer, fusion_decision);
-    }
-
-    return fusion_decision;
-  }
-
-  // Checks whether any operand of `consumer` is reachable from `producer`
-  // following user edges in the HLO graph. If that is the case, we would
-  // introduce a cycle by fusing `producer` into `consumer`.
-  bool OperandReachableFromProducer(const HloInstruction* producer,
-                                    const HloInstruction* consumer) {
-    for (const auto* consumer_operand : consumer->operands()) {
-      CHECK(reachability_->IsPresent(consumer_operand) &&
-            reachability_->IsPresent(producer))
-          << "Reachability map is incomplete. This should never "
-             "happen.";
-      if (producer != consumer_operand &&
-          reachability_->IsReachable(producer, consumer_operand)) {
-        return true;
-      }
-    }
-    return false;
   }
 
   std::vector<HloInstruction*> FindPossibleConsumersForTritonMultiOutputFusion(
@@ -1011,58 +698,84 @@ class PriorityFusionQueue {
     return FusionDecision::Allow();
   }
 
-  FusionDecision CanFuseWithAllNonBitcastUsers(HloInstruction* producer) {
-    if (producer->users().empty()) {
-      return FusionDecision::Forbid("No users to fuse");
+  // Returns a map from consumer to BlockLevelParameters. This is used to
+  // determine if a producer-consumer fusion is a Triton fusion.
+  absl::flat_hash_map<const HloInstruction*, BlockLevelParameters>
+  GetCurrentBlockLevelParametersMap(bool use_multi_output_fusion) {
+    absl::flat_hash_map<const HloInstruction*, BlockLevelParameters> result;
+
+    for (const HloInstruction* consumer : current_consumers()) {
+      FusionDeduplicationCache::FusionId id;
+      {
+        absl::MutexLock lock(fusion_deduplication_cache_mutex_);
+        id = fusion_deduplication_cache_.GetFusionId(
+            current_producer(), consumer, use_multi_output_fusion);
+      }
+
+      absl::MutexLock lock(tiled_run_time_data_cache_mutex_);
+      auto tiled_rt_data_it = tiled_run_time_data_cache_.find(id);
+      if (tiled_rt_data_it != tiled_run_time_data_cache_.end()) {
+        if (const auto* tiled_rt_data =
+                std::get_if<TiledRunTimeData>(&tiled_rt_data_it->second)) {
+          result.insert({consumer, tiled_rt_data->block_level_parameters});
+        }
+      }
     }
 
-    bool has_non_bitcast_user = false;
-    for (const auto& user : producer->users()) {
-      if (IsFusibleBitcast(*user)) {
-        continue;
-      }
-      has_non_bitcast_user = true;
-      if (auto fusion_decision = CanFuseCached(producer, user);
-          !fusion_decision) {
-        VLOG(10) << "Cannot fuse " << producer->name() << " with "
-                 << user->name() << ", because: " << fusion_decision.Explain();
-        if (dump_fusion_visualization_) {
-          RegisterFusionState(
-              *computation_,
-              absl::StrCat("Cannot fuse producer |", producer->name(),
-                           "| with consumer |", user->name(),
-                           "|: ", fusion_decision.Explain()),
-              *user, producer);
-        }
-        return fusion_decision;
-      }
-    }
-    if (!has_non_bitcast_user) {
-      return FusionDecision::Forbid(
-          "not fusing because there are only bitcast users");
-    }
-    return FusionDecision::Allow();
+    return result;
   }
 
-  // Store computation for cost analysis.
-  HloComputation* computation_;
+  void UpdateRuntimes(
+      GpuPerformanceModel::RunTimes& runtimes, const HloInstruction* consumer,
+      const absl::flat_hash_map<const HloInstruction*, absl::Duration>&
+          original_consumers) {
+    auto it = original_consumers.find(consumer);
+    if (it != original_consumers.end()) {
+      runtimes.time_fused += it->second;
+      auto consumer_cache_result =
+          combined_gpu_performance_model_.GetCache().Get(*consumer);
+      CHECK(consumer_cache_result.has_value());
+      runtimes.time_unfused += (*consumer_cache_result).exec_time;
+    }
+  }
+
+  // Prepare for incremental updates.
+  void ComputeRuntimesOfRemovedConsumers() {
+    for (HloInstruction* operand : OperandsWithNewConsumers()) {
+      // Checks if this producer's priority was calculated before. If so, we can
+      // do incremental update here.
+      if (!GetCurrentPriority(operand).has_value()) {
+        continue;
+      }
+      // Get all of this producer's original consumers. Bitcast/constant have
+      // priority calculated but they don't have cache entries.
+      if (!combined_gpu_performance_model_.GetCache().ContainsConsumers(
+              *operand)) {
+        continue;
+      }
+      const auto& original_consumers =
+          combined_gpu_performance_model_.GetCache().GetAllConsumers(*operand);
+      GpuPerformanceModel::RunTimes runtimes;
+      for (auto consumer : current_consumers()) {
+        UpdateRuntimes(runtimes, consumer, original_consumers);
+      }
+      UpdateRuntimes(runtimes, current_producer(), original_consumers);
+      auto operand_cache_result =
+          combined_gpu_performance_model_.GetCache().Get(*operand);
+      runtimes.time_unfused += (*operand_cache_result).exec_time +
+                               GpuPerformanceModel::kKernelLaunchOverhead;
+      operands_to_removed_consumers_runtimes_.emplace(operand, runtimes);
+    }
+  }
 
   const se::DeviceDescription* device_info_;
 
-  // Cost Analysis that is used to estimate the cost of a fusion.
+  // Cost Analysis that is used to estimate the cost of a fusion. Owned here;
+  // the base class holds a pointer to it.
   std::unique_ptr<GpuHloCostAnalysis> cost_analysis_;
 
   // Combined performance model.
   CombinedGpuPerformanceModel combined_gpu_performance_model_;
-
-  // The priority queue of producers, implemented as an ordered map, where a
-  // key is a pair: the first element is the priority and the second element is
-  // the unique ID of the instruction to break ties.
-  using PriorityQueue = std::map<std::pair<Priority, int64_t>, HloInstruction*>;
-  PriorityQueue producer_priority_queue_;
-
-  // A reverse map that helps find an instruction in the priority queue.
-  absl::flat_hash_map<HloInstruction*, PriorityQueue::iterator> reverse_map_;
 
   // Stores a mapping from the producer to the preferred consumer to fuse into.
   // This is only used in case that we want to use ProducerConsumer multi-output
@@ -1071,42 +784,23 @@ class PriorityFusionQueue {
       ABSL_GUARDED_BY(preferred_consumer_mutex_);
   absl::Mutex preferred_consumer_mutex_;
 
-  // The current producer being visited.
-  HloInstruction* current_producer_;
-
-  // The current consumers being visited.
-  std::vector<HloInstruction*> current_consumers_;
-
-  // The set of producers whose priorities need to be updated. Their
-  // priorities are changed because their neighbors got fused, but we delay
-  // the priority updates until current_consumers_ becomes empty. This is to
-  // avoid recomputing priorities multiple times before we dequeue a new
-  // producer.
-  absl::flat_hash_set<HloInstruction*> to_update_priority_;
-  absl::flat_hash_map<HloInstruction*, std::vector<HloInstruction*>>
-      operands_to_new_consumers_;
+  // The runtimes that the current producer's operands lose by having some of
+  // their consumers fused away. Valid from PrepareForPriorityUpdate() until the
+  // next one.
   absl::flat_hash_map<HloInstruction*, GpuPerformanceModel::RunTimes>
       operands_to_removed_consumers_runtimes_;
-  // Proto with structured logs of fusion decisions. Used only for debugging. If
-  // null, logging is disabled.
-  FusionProcessDumpProto* fusion_process_dump_;
-  absl::Mutex fusion_process_dump_mutex_;
 
-  tsl::thread::ThreadPool* thread_pool_;
+  // The block-level parameters of the fusions the current producer is about to
+  // take part in. Snapshotted at dequeue time, because it is keyed on fusion
+  // ids that are only valid before the fusion happens.
+  absl::flat_hash_map<const HloInstruction*, BlockLevelParameters>
+      block_level_parameters_map_;
 
   HloFusionAnalysisCache& fusion_analysis_cache_;
 
   FusionDeduplicationCache& fusion_deduplication_cache_
       ABSL_GUARDED_BY(fusion_deduplication_cache_mutex_);
   absl::Mutex fusion_deduplication_cache_mutex_;
-
-  // Caches result of can_fuse for a (producer, consumer) pair. A cache entry is
-  // invalidated if producer or consumer is modified.
-  absl::flat_hash_map<
-      const HloInstruction*,
-      absl::flat_hash_map<const HloInstruction*, FusionDecision>>
-      can_fuse_cache_;
-  absl::Mutex can_fuse_cache_mutex_;
 
   absl::flat_hash_map<FusionDeduplicationCache::FusionId,
                       TiledRunTimeDataOrError>
@@ -1118,39 +812,31 @@ class PriorityFusionQueue {
   // like shared memory usage or number of unnested reductions of fusion nodes.
   FusionInfoCache fusion_info_cache_;
 
-  // Allows evaluation of whether an HloInstruction is an ancestor of another
-  // HloInstruction.
-  std::unique_ptr<HloDfsReachability> reachability_;
-
   // If true, redirect all fusion decisions to Triton fusion.
   bool triton_heroless_fusion_enabled_;
 
   const AliasInfo* alias_info_;
-
-  bool dump_fusion_visualization_;
 };
 
 }  // namespace
 
-// Return true, if instr is a small constant.
-//
-// There is not single definition for what is a small constant in XLA.
-// IrEmitterContext::emit_constant treats as small only constants of 1 element.
-// HloPrintOptions::print_large_constants is effective for constants larger
-// than 10 elements.
-//
-// This function matches the emitter logic.
-bool IsSmallConstant(const HloInstruction* instr) {
-  return HloPredicateIsOp<HloOpcode::kConstant>(instr) &&
-         instr->shape().IsArray() && ShapeUtil::ElementsIn(instr->shape()) <= 1;
+absl::StatusOr<std::unique_ptr<PriorityFusionQueueBase>>
+PriorityFusion::CreateQueue(HloComputation* computation) {
+  auto cost_analysis = std::make_unique<GpuHloCostAnalysis>(
+      cost_analysis_options_, device_info_);
+  auto queue = std::make_unique<PriorityFusionQueue>(
+      computation, std::move(cost_analysis), cost_analysis_options_,
+      &device_info_, logger_.get(), thread_pool_, mlir_context_,
+      fusion_analysis_cache_, *fusion_deduplication_cache_,
+      triton_heroless_fusion_enabled_, alias_info_, use_experimental_tiling_);
+  ABSL_RETURN_IF_ERROR(queue->Initialize());
+  return queue;
 }
 
-bool PriorityFusion::ConsumeFuel(HloInstruction* producer,
-                                 HloInstruction* consumer) {
-  return xla::ConsumeFuel(name(), /*ran_out_of_fuel_msg=*/[&] {
-    return absl::StrFormat("Not fusing producer %s with consumer %s",
-                           producer->name(), consumer->name());
-  });
+std::vector<HloComputation*> PriorityFusion::GetFusibleComputations(
+    const HloModule& module,
+    const absl::flat_hash_set<absl::string_view>& execution_threads) {
+  return gpu::GetFusibleComputations(module, execution_threads);
 }
 
 FusionDecision PriorityFusion::CanFuseConstant(const HloInstruction* constant,
@@ -1192,138 +878,29 @@ absl::StatusOr<bool> PriorityFusion::RunImpl(
   if (dump_enabled) {
     fusion_process_dump_ = std::make_unique<FusionProcessDumpProto>();
     *fusion_process_dump_->mutable_gpu_device_info() = device_info_.ToProto();
-  }
-
-  // Compute the computations within which more fusion is possible.
-  auto fusible_computations =
-      GetFusibleComputations(*module, execution_threads);
-
-  if (dump_enabled) {
     fusion_process_dump_->set_hlo_module_before_fusion(
         module->ToString(HloPrintOptions::ShortParsable()));
+    logger_ =
+        std::make_unique<FusionProcessDumpLogger>(fusion_process_dump_.get());
+  } else {
+    fusion_process_dump_ = nullptr;
+    logger_ = nullptr;
   }
 
-  bool triton_heroless_fusion_enabled =
+  triton_heroless_fusion_enabled_ =
       module->config()
           .debug_options()
           .xla_gpu_experimental_enable_triton_heroless_priority_fusion();
 
-  bool use_experimental_tiling =
-      module->config()
-          .debug_options()
-          .xla_gpu_experimental_enable_tiling_propagation();
+  use_experimental_tiling_ = module->config()
+                                 .debug_options()
+                                 .xla_gpu_experimental_enable_tiling_propagation();
 
-  FusionDeduplicationCache fusion_deduplication_cache =
-      FusionDeduplicationCache::Create(*module, IsFusible);
+  fusion_deduplication_cache_ = std::make_unique<FusionDeduplicationCache>(
+      FusionDeduplicationCache::Create(*module, IsFusible));
 
-  bool changed = false;
-  for (auto* computation : fusible_computations) {
-    CHECK(!computation->IsFusionComputation());
-
-    ABSL_ASSIGN_OR_RETURN(
-        std::unique_ptr<PriorityFusionQueue> fusion_queue,
-        PriorityFusionQueue::Create(
-            computation, cost_analysis_options_, &device_info_,
-            fusion_process_dump_.get(), thread_pool_, mlir_context_,
-            fusion_analysis_cache_, fusion_deduplication_cache,
-            triton_heroless_fusion_enabled, alias_info_,
-            use_experimental_tiling));
-
-    while (fusion_queue->DequeueNextProducer()) {
-      auto producer = fusion_queue->current_producer();
-
-      auto preferred_consumer = fusion_queue->GetPreferredConsumer(producer);
-      std::vector<HloInstruction*> consumers =
-          fusion_queue->current_consumers();
-      bool use_multi_output_fusion = preferred_consumer.has_value();
-      int64_t pre_fusion_producer_id = producer->unique_id();
-      absl::flat_hash_set<int64_t> pre_fusion_consumer_ids;
-      absl::flat_hash_map<const HloInstruction*, BlockLevelParameters>
-          block_level_parameters_map =
-              fusion_queue->GetCurrentBlockLevelParametersMap(
-                  use_multi_output_fusion);
-
-      for (auto* consumer : consumers) {
-        // Don't fuse into single bitcasts. We ignore them in the check
-        // CanFuseWithAllNonBitcastUsers(), so we need to check it here.
-        if (IsFusibleBitcast(*consumer)) {
-          continue;
-        }
-        if (!ConsumeFuel(producer, consumer)) {
-          continue;
-        }
-
-        VLOG(5) << "next: " << consumer->name() << "(" << consumer << ") + "
-                << producer->name() << "(" << producer << ")";
-
-        int64_t consumer_operand_index = consumer->operand_index(producer);
-
-        fusion_queue->PreFusion(producer, consumer);
-        int64_t consumer_pre_fusion_id = consumer->unique_id();
-        pre_fusion_consumer_ids.insert(consumer_pre_fusion_id);
-        auto fusion_instruction =
-            Fuse(producer, consumer, use_multi_output_fusion);
-        auto backend_config_it = block_level_parameters_map.find(consumer);
-        if (backend_config_it != block_level_parameters_map.end()) {
-          ABSL_RETURN_IF_ERROR(fusion_instruction->set_backend_config(
-              GetTritonGpuBackendConfig(backend_config_it->second)));
-          fusion_instruction->set_fusion_kind(
-              HloInstruction::FusionKind::kCustom);
-        }
-        fusion_queue->OnFusingInstruction(fusion_instruction, producer,
-                                          consumer, consumer_operand_index,
-                                          consumer_pre_fusion_id);
-
-        changed = true;
-      }
-
-      fusion_queue->ComputeRuntimesOfRemovedConsumers();
-      if (use_multi_output_fusion || producer->user_count() == 0) {
-        fusion_queue->InvalidateCaches(producer);
-        fusion_queue->RemoveInstruction(producer);
-        fusion_analysis_cache_.Invalidate(pre_fusion_producer_id);
-        // When we use ProducerConsumer multi-output fusion, `producer` will
-        // have been removed already.
-        if (!use_multi_output_fusion) {
-          producer->DetachFromOperandsAndUsers();
-          ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(producer));
-        }
-      }
-
-      for (auto* consumer : consumers) {
-        fusion_queue->InvalidateCaches(consumer);
-      }
-      for (auto consumer_id : pre_fusion_consumer_ids) {
-        fusion_analysis_cache_.Invalidate(consumer_id);
-      }
-      ABSL_RETURN_IF_ERROR(fusion_queue->UpdatePriorities());
-    }
-
-    // Fuse all constants.
-    std::vector<HloInstruction*> constants;
-    for (auto* instruction : computation->instructions()) {
-      // Small constants should be fused, because they can be folded and
-      // codegened efficiently.
-      // Fusing large constants doesn't give much benefits, because they're
-      // treated like parameters and read from global memory anyway. Fusion
-      // and duplication of large constants can, however, cause problems if we
-      // want to dump hlo and parse back, because in that case duplicated
-      // constants will be filled with different data.
-      if (IsSmallConstant(instruction)) {
-        constants.push_back(instruction);
-      }
-    }
-
-    for (auto* constant : constants) {
-      auto users = constant->users();
-      for (auto* user : users) {
-        if (CanFuseConstant(constant, user)) {
-          Fuse(constant, user);
-          changed = true;
-        }
-      }
-    }
-  }
+  ABSL_ASSIGN_OR_RETURN(bool changed,
+                        PriorityFusionBase::RunImpl(module, execution_threads));
 
   // FusionAnalysis cache uses unique_id as key. IDs are only unique inside one
   // module. It's important to fully clear the cache if the same instance of the
@@ -1359,53 +936,6 @@ HloInstruction::FusionKind PriorityFusion::ChooseKind(
     case HloFusionAnalysis::EmitterFusionKind::kScatter:
       return HloInstruction::FusionKind::kInput;
   }
-}
-
-HloInstruction* PriorityFusion::Fuse(HloInstruction* producer,
-                                     HloInstruction* consumer,
-                                     bool use_multi_output_fusion) {
-  VLOG(2) << "Fusing " << producer->ToString() << " into "
-          << consumer->ToString();
-
-  HloComputation* computation = consumer->parent();
-  auto kind = ChooseKind(producer, consumer);
-  HloInstruction* fusion_instruction = consumer;
-
-  if (HloPredicateIsNotOp<HloOpcode::kFusion>(fusion_instruction)) {
-    fusion_instruction = computation->AddInstruction(
-        HloInstruction::CreateFusion(consumer->shape(), kind, consumer));
-    CHECK_OK(computation->ReplaceInstruction(consumer, fusion_instruction));
-  } else if (kind != fusion_instruction->fusion_kind()) {
-    fusion_instruction->set_fusion_kind(kind);
-  }
-
-  fusion_instruction->set_called_computations_execution_thread(
-      computation->execution_thread());
-
-  if (HloPredicateIsOp<HloOpcode::kFusion>(producer)) {
-    if (use_multi_output_fusion) {
-      fusion_instruction->MergeFusionInstructionIntoMultiOutput(producer);
-    } else {
-      fusion_instruction->MergeFusionInstruction(producer);
-    }
-  } else {
-    if (use_multi_output_fusion) {
-      fusion_instruction->FuseInstructionIntoMultiOutput(producer);
-      // MergeFusionInstructionIntoMultiOutput already removes `producer` from
-      // the computation. Do the same here, so that we have the invariant that
-      // the producer has been cleaned up when multi-output fusion is used.
-      CHECK_EQ(0, producer->user_count());
-      CHECK_OK(producer->parent()->RemoveInstruction(producer));
-    } else {
-      fusion_instruction->FuseInstruction(producer);
-    }
-  }
-
-  if (fusion_instruction != consumer) {
-    VLOG(2) << "       created new fusion: " << fusion_instruction->ToString();
-  }
-
-  return fusion_instruction;
 }
 
 }  // namespace gpu

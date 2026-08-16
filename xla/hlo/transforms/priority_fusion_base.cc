@@ -215,7 +215,8 @@ void PriorityFusionQueueBase::PreFusion(HloInstruction* producer,
   }
 }
 
-void PriorityFusionQueueBase::InvalidateCaches(HloInstruction* instruction) {
+void PriorityFusionQueueBase::InvalidateCaches(HloInstruction* instruction,
+                                              int64_t unique_id) {
   {
     absl::MutexLock lock(can_fuse_cache_mutex_);
     can_fuse_cache_.erase(instruction);
@@ -226,7 +227,7 @@ void PriorityFusionQueueBase::InvalidateCaches(HloInstruction* instruction) {
       }
     }
   }
-  InvalidateBackendCaches(instruction);
+  InvalidateBackendCaches(instruction, unique_id);
 }
 
 void PriorityFusionQueueBase::OnFusingInstruction(
@@ -407,6 +408,16 @@ absl::Span<HloInstruction* const> PriorityFusionQueueBase::NewConsumersOf(
   return it->second;
 }
 
+std::vector<HloInstruction*> PriorityFusionQueueBase::OperandsWithNewConsumers()
+    const {
+  std::vector<HloInstruction*> result;
+  result.reserve(operands_to_new_consumers_.size());
+  for (const auto& [operand, consumers] : operands_to_new_consumers_) {
+    result.push_back(operand);
+  }
+  return result;
+}
+
 void PriorityFusionQueueBase::LogProducerIneligible(
     HloInstruction* producer, const FusionDecision& decision) {
   if (logger_) {
@@ -482,6 +493,16 @@ absl::StatusOr<bool> PriorityFusionBase::RunImpl(
       std::vector<HloInstruction*> consumers =
           fusion_queue->current_consumers();
 
+      // Fusing detaches instructions from the computation, and a detached
+      // instruction can no longer be asked for its unique id. Snapshot the ids
+      // now, while everything is still attached.
+      int64_t producer_pre_fusion_id = producer->unique_id();
+      std::vector<int64_t> consumer_pre_fusion_ids;
+      consumer_pre_fusion_ids.reserve(consumers.size());
+      for (auto* consumer : consumers) {
+        consumer_pre_fusion_ids.push_back(consumer->unique_id());
+      }
+
       for (auto* consumer : consumers) {
         // Don't fuse into a lone bitcast. CanFuseWithAllNonBitcastUsers()
         // ignores bitcast users, so this has to be checked here.
@@ -497,7 +518,6 @@ absl::StatusOr<bool> PriorityFusionBase::RunImpl(
 
         int64_t consumer_operand_index = consumer->operand_index(producer);
         int64_t consumer_pre_fusion_id = consumer->unique_id();
-
         fusion_queue->PreFusion(producer, consumer);
         HloInstruction* fusion_instruction =
             Fuse(producer, consumer, use_multi_output_fusion);
@@ -510,7 +530,7 @@ absl::StatusOr<bool> PriorityFusionBase::RunImpl(
 
       fusion_queue->PrepareForPriorityUpdate();
       if (use_multi_output_fusion || producer->user_count() == 0) {
-        fusion_queue->InvalidateCaches(producer);
+        fusion_queue->InvalidateCaches(producer, producer_pre_fusion_id);
         fusion_queue->RemoveInstruction(producer);
         // With multi-output fusion `producer` has already been removed from the
         // computation by Fuse().
@@ -520,8 +540,8 @@ absl::StatusOr<bool> PriorityFusionBase::RunImpl(
         }
       }
 
-      for (auto* consumer : consumers) {
-        fusion_queue->InvalidateCaches(consumer);
+      for (size_t i = 0; i < consumers.size(); ++i) {
+        fusion_queue->InvalidateCaches(consumers[i], consumer_pre_fusion_ids[i]);
       }
       ABSL_RETURN_IF_ERROR(fusion_queue->UpdatePriorities());
     }

@@ -133,9 +133,11 @@ class PriorityFusionQueueBase {
   // cost analysis are silently wrong, so the base owns that ordering.
   absl::Status UpdatePriorities();
 
-  // Drops all cached information about `instruction`. Called before the
-  // instruction is fused; it may be either the producer or a consumer.
-  void InvalidateCaches(HloInstruction* instruction);
+  // Drops all cached information about `instruction`. It may be either the
+  // producer or a consumer of the fusion that was just performed, and it may
+  // already have been detached from the computation -- which is why the id it
+  // had before the fusion has to be passed in rather than read back out of it.
+  void InvalidateCaches(HloInstruction* instruction, int64_t unique_id);
 
   // Drops `instruction` from the queue entirely.
   virtual void RemoveInstruction(HloInstruction* instruction);
@@ -206,8 +208,11 @@ class PriorityFusionQueueBase {
   }
 
   // Drops backend-owned cached information about `instruction`. Called from
-  // InvalidateCaches(), while `instruction` is still dereferenceable.
-  virtual void InvalidateBackendCaches(HloInstruction* instruction) {}
+  // InvalidateCaches(). `instruction` is dereferenceable but may already have
+  // been detached from its computation, so use `unique_id` rather than
+  // instruction->unique_id(), which CHECK-fails on a detached instruction.
+  virtual void InvalidateBackendCaches(HloInstruction* instruction,
+                                       int64_t unique_id) {}
 
   // Called at the end of a successful DequeueNextProducer().
   virtual void OnProducerDequeued() {}
@@ -233,6 +238,10 @@ class PriorityFusionQueueBase {
 
   // The consumers `operand` has gained since the last UpdatePriorities().
   absl::Span<HloInstruction* const> NewConsumersOf(HloInstruction* operand);
+
+  // Every instruction that has gained a consumer since the last
+  // UpdatePriorities(), i.e. every valid argument to NewConsumersOf().
+  std::vector<HloInstruction*> OperandsWithNewConsumers() const;
 
   // Records that `producer` is not a fusion candidate, for the dump formats.
   void LogProducerIneligible(HloInstruction* producer,
