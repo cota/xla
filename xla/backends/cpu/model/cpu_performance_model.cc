@@ -204,7 +204,21 @@ bool DefeatsVectorization(const HloInstruction& instr) {
 
 double CpuPerformanceModel::EffectiveBandwidth(
     int64_t working_set_bytes) const {
-  const int64_t l2_capacity = options_.l2_bytes_per_thread * options_.threads;
+  // The tier boundaries have to be monotonic, or a smaller tier shadows the
+  // larger ones and they become unreachable.
+  //
+  // l2_bytes_per_thread * threads is the aggregate L2 across the thread pool.
+  // On a many-core machine that exceeds the last level cache -- with the
+  // defaults and 224 threads it is 224 MiB against a 32 MiB LLC -- and then
+  // every working set below 224 MiB is priced at aggregate L2 bandwidth
+  // (14 TB/s), the LLC and DRAM tiers never fire at all, and the memory side
+  // of the model is inert. That is not a hypothetical: it is what this model
+  // was doing, and it is why sweeping dram_bw had no measurable effect.
+  //
+  // Data larger than the last level cache cannot be resident anywhere, however
+  // the threads are arranged, so cap the L2 tier there.
+  const int64_t l2_capacity = std::min(
+      options_.l2_bytes_per_thread * options_.threads, options_.llc_bytes);
   if (working_set_bytes <= l2_capacity) {
     return options_.l2_bw_per_thread * options_.threads;
   }

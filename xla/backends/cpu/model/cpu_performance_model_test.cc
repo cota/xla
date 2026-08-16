@@ -114,6 +114,24 @@ TEST_F(CpuPerformanceModelTest, BandwidthDegradesWithWorkingSet) {
   EXPECT_EQ(in_dram, options.dram_bw);
 }
 
+// Regression test: with a high thread count the aggregate L2 tier can exceed
+// the LLC tier, which used to make the LLC and DRAM tiers unreachable and the
+// whole memory side of the model inert.
+TEST_F(CpuPerformanceModelTest, DramTierIsReachableAtHighThreadCounts) {
+  CpuCostModelOptions options;
+  options.threads = 224;  // aggregate L2 would be 224 MiB, LLC is 32 MiB
+  CpuPerformanceModel model(options);
+
+  ASSERT_GT(options.l2_bytes_per_thread * options.threads, options.llc_bytes)
+      << "this test is only meaningful when the tiers would be misordered";
+
+  // A working set well past the LLC must be priced at DRAM bandwidth, not at
+  // aggregate-L2 bandwidth.
+  EXPECT_EQ(model.EffectiveBandwidth(options.llc_bytes * 4), options.dram_bw);
+  // And something small still gets the fast tier.
+  EXPECT_GT(model.EffectiveBandwidth(1 << 10), options.dram_bw);
+}
+
 TEST_F(CpuPerformanceModelTest, BandwidthIsMonotonicallyNonIncreasing) {
   CpuPerformanceModel model{CpuCostModelOptions()};
   double previous = model.EffectiveBandwidth(0);

@@ -26,8 +26,11 @@ HOW TO RESUME
      named in STATUS above.
   2. Read section 9 (Progress log) bottom-up for what the last session did.
   3. Read section 8 (Decision log) before re-litigating any design choice.
-  4. Update STATUS, section 9, and section 10 before ending a session.
-     Commit PROBLEM.txt together with the code it describes.
+  4. *** READ SECTION 11 (REJECTED IDEAS) BEFORE TRYING ANYTHING. *** It is
+     the index of things already measured and found not to work, with the
+     numbers. Every entry cost real time to establish.
+  5. Update STATUS, section 9, section 10 and section 11 before ending a
+     session. Commit PROBLEM.txt together with the code it describes.
 
 ================================================================================
 1. GOAL
@@ -659,6 +662,57 @@ explained before it is accepted.
             the P2 gate, when the GPU subclass is real and the count is known
             to be final rather than predicted. If P2 needs even one hook that
             mutates queue state, fall back to D8 option (a).
+2026-08-16  D34: reproducibility + pooled statistics for the P5-c result.
+            Ran code_size_penalty_ns=1 TWICE independently (full-csp1,
+            full-csp1b). Same-config-vs-same-config:
+                exec    1.000x   <- execution results are highly reproducible
+                compile 0.958x   <- COMPILE noise is ~4%, much worse than the
+                                    1.2% the full-off/full-off-b pair suggested
+            Pooling both baselines (6 reps) and both candidates (6 reps):
+                            exec       compile
+                penalty=0   1.0644x    0.8626x
+                penalty=1   1.0892x    0.9014x
+            CONSEQUENCE, and it narrows the D33 claim further: the compile
+            GEOMEAN improvement (4.3%) is about the same size as the measured
+            compile noise (4.2%), so it is NOT established on the geomean.
+            What IS established is the TAIL, which was the actual objection:
+                jax.b380427514.regular  off 8111ms -> p=0 19328ms (0.42x)
+                                                   -> p=1 11080ms (0.73x)
+                jax.b380427514.dynamic  off 7597ms -> p=0 19166ms (0.40x)
+                                                   -> p=1  9708ms (0.78x)
+            Those are 8-19 SECOND compiles; a 43% reduction on them is far
+            outside any plausible noise. So: the code-size term fixes the
+            worst-case compile regression, and its effect on the compile mean
+            is not separable from noise.
+            penalty=3 is not better than 1: same compile (0.923x) but a worse
+            execution worst case (0.669x vs 0.950x).
+2026-08-16  D35: *** THE CACHE-TIER MODEL WAS DEAD CODE, and the VLOG guard
+            added for R-14 is what caught it. *** Printing the resolved
+            CpuCostModelOptions showed threads=224, not the default 8 -- the
+            benchmark's module config supplies intra_op_parallelism_threads,
+            so FromModuleConfig picks it up. Two corrections follow:
+              1. D25's threads sweep was really only ONE data point. The
+                 "default" runs were already threads=224, so the 224 sweep
+                 point was a no-op and only 15 was a real test. D25's claim
+                 that "the default of 8 is wrong here" is itself WRONG.
+              2. Much worse: with threads=224 the aggregate L2 tier is
+                 1 MiB * 224 = 224 MiB, which EXCEEDS llc_bytes = 32 MiB. The
+                 step function tests L2 first, so the LLC and DRAM tiers were
+                 UNREACHABLE and every working set below 224 MiB was priced at
+                 14 TB/s -- underestimating memory time by up to 700x (a
+                 100 MiB working set: 0.007ms modelled vs 5.2ms at DRAM speed).
+            So EffectiveBandwidth(), which D17 called the model's single most
+            important term and the whole reason this is a CPU model rather
+            than a rescaled GPU one, was inert for every benchmark in the
+            suite. THIS FULLY EXPLAINS R-2 (dram_bw flat): it was never
+            consulted. It probably also explains why the model's memory
+            reasoning never showed up in the results (D31).
+            FIX: cap the L2 tier at llc_bytes, since data larger than the last
+            level cache cannot be resident however the threads are arranged.
+            Regression test: DramTierIsReachableAtHighThreadCounts.
+            NOT YET MEASURED -- the fix changes the model for every decision,
+            so it needs a full-suite run and possibly a re-sweep of dram_bw,
+            which was previously untestable.
 2026-08-16  D33: code_size_penalty_ns TUNED on the full suite. It does what
             it was built for -- and NOT what the headline number first
             suggested.
@@ -1192,4 +1246,90 @@ Q7. [OPEN - USER DECISION, P5-d] Should xla_cpu_priority_fusion be flipped ON
             machine-specificity; (d) land the shared base + GPU refactor
             (P1/P2, already independently useful and revertable) and keep the
             CPU pass experimental.
+================================================================================
+
+================================================================================
+11. REJECTED IDEAS — READ THIS BEFORE TRYING ANYTHING
+================================================================================
+Things already tried and measured, so nobody burns the time again. Each line
+says what was tried, what happened, and where the detail lives.
+
+--- COST MODEL CONSTANTS (all measured on the benchmark suite) ---
+R-1  Tuning `threads` to match the real core count.  FLAT, but see D35 --
+     this entry was based on a WRONG premise. 15 -> 0.997x, 224 -> 0.994x.
+     The "default" was never 8: the benchmark's module config supplies
+     intra_op_parallelism_threads=224, so the 224 point was a no-op and only
+     15 was a real test. Detail: D25, corrected by D35.
+R-2  Tuning `dram_bw`.  FLAT -- BUT THE EXPERIMENT WAS INVALID. 5 -> 1.001x,
+     80 -> 0.988x. D35 found why: with threads=224 the aggregate L2 tier
+     (224 MiB) exceeded llc_bytes (32 MiB), so the DRAM tier was unreachable
+     and dram_bw was never read. RETEST after the D35 fix before believing
+     this one. Detail: D25 -> D35.
+R-3  Tuning `vectorization_penalty`.  FLAT. 1 -> 0.990x, 8 -> 0.994x. D25.
+R-4  Tuning `thunk_overhead_ns` for a win.  NO WIN AVAILABLE.
+     It only matters when badly WRONG: 0..300 are indistinguishable, 3000 is a
+     disaster (0.918x, worst 0.713x). 30 looked like +1.7% at 3 reps and
+     measured 1.000x at 7. Keep it small; do not expect a win from it. D25.
+
+--- DUPLICATION LIMITS (every one of these has a CLIFF) ---
+R-5  max_code_duplication=1 to cut compile time.  REJECTED.
+     Gives up the whole execution win (1.054x -> 0.968x) to buy 3 points of
+     compile, and destroys a benchmark to 0.138x. Duplication is LOAD-BEARING
+     for the execution win. Intermediate values do not help either. D30.
+R-6  code_size_penalty_ns=10.  REJECTED. exec 1.007x, one benchmark at 0.135x.
+     Same cliff as R-5. The useful setting is 1. D33.
+     GENERAL LESSON: every duplication limit tried has a cliff just above the
+     useful value. Prefer the gentlest setting that works.
+
+--- HYPOTHESES THAT DIED ON CONTACT WITH MEASUREMENT ---
+R-7  "The compile-time regression is the D23 FusionNodeIndexingEvaluation
+     rebuild."  WRONG. With the duplication check compiled out entirely, the
+     worst benchmark still took 23.4s vs 7.5s. The cause is code bloat
+     (2.16x the instructions). Measure before optimising. D27.
+R-8  Caching FusionNodeIndexingEvaluation stamped with
+     (unique_id, fused_instruction_count, operand_count).  CRASHES.
+     That stamp does not detect staleness; the D23 regression test catches it
+     immediately with indexing_users_.at(). If you want this cache, you need a
+     stamp that provably changes on every mutation. D27.
+R-9  "Duplication is causing the regressions" (inferred from 3 fast-set
+     benchmarks).  BACKWARDS at full-suite scale. See R-5. D24 -> D30.
+R-10 Relaxing the "producer is itself a fusion" check in CanFuse to allow
+     fusion merging.  RIGHT IDEA, WRONG PLACE. That check is unreachable,
+     because CanBeLoopFused() rejects kFusion first. The fix belongs in the
+     loop-fusibility test (IsMergeableLoopFusion). D22.
+
+--- BENCHMARKING METHODOLOGY ---
+R-11 Trusting the 5-benchmark fast set.  IT IS THE WRONG SAMPLE.
+     It reported 1.000x for a config the full suite scores at 1.054x, because
+     it contains NONE of the big winners. Three tuning rounds were spent
+     against it. Use the full suite for any conclusion. D26.
+R-12 Assuming a bigger benchmark set is a quieter one.  FALSE HERE.
+     The 34-benchmark full set has a WORSE noise floor than the 5-benchmark
+     fast set (3.1% vs 2.6% p99 at 3 reps), because several members carry
+     35-55% within-tag spread. Measure the floor for any set you rely on. D29.
+R-13 NUMA pinning to reduce variance.  REJECTED (pre-existing). Does not reduce
+     variance and moves the operating point. Section 7, "DO NOT PIN".
+
+R-16 Believing a swept constant is "flat" without checking it was READ.
+     R-2 was flat because the code path never consulted it (D35). Before
+     concluding a knob does not matter, confirm it is actually reachable --
+     TF_CPP_VMODULE=cpu_priority_fusion=1 prints the resolved options, and for
+     a derived quantity like a bandwidth tier, print or hand-compute the
+     branch that is actually taken.
+
+--- OPERATIONAL TRAPS (silent, cost real time) ---
+R-14 *** A MALFORMED --xla_backend_extra_options SILENTLY DISABLES THE PASS. ***
+     Writing
+         --xla_flags="--xla_dump_to=D xla_cpu_priority_fusion=true,..."
+     instead of
+         --xla_flags="--xla_dump_to=D --xla_backend_extra_options=xla_cpu_priority_fusion=true,..."
+     produces NO error. The whole sweep runs with priority fusion OFF and every
+     point looks identical. A typo in a KEY name is ignored just as silently.
+     SANITY CHECK: if every point in a sweep gives byte-identical output, or
+     output identical to the flag-off baseline, suspect this first. Run with
+     TF_CPP_VMODULE=cpu_priority_fusion=1 to see the resolved
+     CpuCostModelOptions and confirm the flags actually landed.
+R-15 `--hlo_paths_absolute` is a BOOLEAN, not the path list. Pass
+     `--hlo_paths_absolute --hlo_paths=/abs/path`. Getting it wrong errors out
+     loudly, so this one is cheap -- unlike R-14.
 ================================================================================

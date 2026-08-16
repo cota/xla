@@ -48,6 +48,7 @@ limitations under the License.
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/instruction_fusion.h"
 #include "xla/shape_util.h"
+#include "xla/tsl/platform/logging.h"
 #include "xla/tsl/platform/threadpool.h"
 
 namespace xla::cpu {
@@ -534,6 +535,10 @@ absl::StatusOr<bool> CpuPriorityFusion::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
   cost_model_options_ = CpuCostModelOptions::FromModuleConfig(module->config());
+  // A malformed or misspelled xla_backend_extra_options key is silently
+  // ignored, which makes a whole benchmark sweep look like it ran when it did
+  // not. Log what actually took effect so that is checkable.
+  VLOG(1) << "CpuPriorityFusion running with " << cost_model_options_.ToString();
   ComputeInstructionsToSkip(module, execution_threads);
   return PriorityFusionBase::RunImpl(module, execution_threads);
 }

@@ -176,6 +176,7 @@ cc_library(
         "//xla/service/cpu:cpu_instruction_fusion",
         "//xla/service/cpu:cpu_options",
         "//xla/tsl/platform:env",
+        "//xla/tsl/platform:logging",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
