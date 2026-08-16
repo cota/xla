@@ -1,0 +1,18 @@
+{
+  "tag": "pinned-a",
+  "set": "fast",
+  "xla_flags": "",
+  "reps": 7,
+  "pin": 0,
+  "git_sha": "75216e702779ff05c2665819cd88a215e4ce7624",
+  "benchmarks": [
+    "gemma3_1b_flax_call",
+    "dlrm_keras_jax_f32_train_step",
+    "resnet50_keras_jax_f32",
+    "layer_norm_1x4096x768_bf16",
+    "mha_block_1x12x128x64_bf16",
+    "sum_axis_1x4096x1024_bf16",
+    "mean_axis_1x4096x1024_bf16",
+    "jax.b380442861"
+  ]
+}

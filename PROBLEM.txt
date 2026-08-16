@@ -1,0 +1,625 @@
+================================================================================
+PROBLEM.txt — Adopt XLA:GPU's PriorityFusion mechanism for XLA:CPU
+================================================================================
+STATUS:    P0 COMPLETE. Build works (P0-a); GPU priority_fusion_test runs here
+           and is our R2 gate (P0-b); harness built and baseline + noise floor
+           measured (P0-c). No compiler code written yet.
+           NEXT ACTION: P1 — extract PriorityFusionBase into
+           xla/hlo/transforms/, watching the kill criteria.
+UPDATED:   2026-08-16
+BRANCH:    pf-cpu
+BASE SHA:  75216e7027
+
+HOW TO RESUME
+  1. Read section 1 (Goal), 2 (Hard rules), 5 (Plan) — then jump to the phase
+     named in STATUS above.
+  2. Read section 9 (Progress log) bottom-up for what the last session did.
+  3. Read section 8 (Decision log) before re-litigating any design choice.
+  4. Update STATUS, section 9, and section 10 before ending a session.
+     Commit PROBLEM.txt together with the code it describes.
+
+================================================================================
+1. GOAL
+================================================================================
+XLA:CPU currently fuses with CpuInstructionFusion (xla/service/cpu/
+cpu_instruction_fusion.cc): a greedy, post-order, rule-based pass built on
+InstructionFusion. Decisions are a pile of hand-written vetoes with no notion of
+"how much does this fusion actually buy us".
+
+XLA:GPU uses PriorityFusion (xla/backends/gpu/transforms/priority_fusion.cc): a
+cost-model-driven worklist. Each fusible producer gets
+    priority = time_unfused - time_fused
+computed by a performance model, producers sit in a max-priority queue, the best
+one is fused into all its consumers, and the priorities of affected neighbours
+are recomputed. See the header comment in priority_fusion.h for the canonical
+description.
+
+We want that mechanism on CPU, driven by a CPU cost model, and we want the
+mechanism itself shared between the two backends rather than copy-pasted.
+
+Success = geomean execution-time win across the HLO benchmark suite (section 7)
+with no test regressions and no unacceptable compile-time regression.
+
+================================================================================
+2. HARD RULES (do not violate; ask before bending)
+================================================================================
+R1. The shared priority-fusion class must NOT depend on CUDA, ROCm, Triton,
+    stream_executor GPU headers, or anything else GPU-specific. Backend
+    specifics go behind virtual hooks.
+R2. XLA:GPU behaviour must be unchanged. This box has no CUDA and no GPU. GPU
+    equivalence is argued from code inspection plus whatever GPU-targeted tests
+    turn out to be runnable here (see P0-a).
+R3. Existing tests MUST NOT be edited to make them pass. Adding new tests is
+    encouraged. A test may be changed ONLY if you can demonstrate in the
+    Decision log that it is overfit to the old fusion strategy (e.g. it asserts
+    a specific fusion shape rather than a semantic property), and you say so
+    explicitly in the commit message.
+R4. Benchmark HLO files must not be modified.
+R5. Benchmarks are run serially. Never run two benchmarks, or a benchmark and a
+    build, concurrently — it destroys the measurement.
+R6. Commit at every phase gate (section 5) and at every confirmed benchmark win.
+    Small, reviewable commits; PROBLEM.txt updated in the same commit.
+
+================================================================================
+3. ENVIRONMENT & COMMANDS
+================================================================================
+Repo: /mnt/disks/workspace/src/.slopmux/checkouts/xla/pf-cpu
+      (git, branch pf-cpu, main branch = main)
+Machine: 224 cores, 944 GB RAM. bazel 8.7.0 on PATH. Builds can be wide; expect
+a cold XLA build to still take a long time. Warm the cache early, keep it warm.
+NOTE: bazel serializes on the workspace lock — a build in flight blocks even
+`bazel query`. Plan around it; don't interleave.
+
+CPU tests:
+    bazel test --nokeep_going //xla/backends/cpu/...
+  Full run is slow. For quick sanity use targeted subsets, e.g.
+    bazel test --nokeep_going //xla/service/cpu:cpu_instruction_fusion_test
+    bazel test --nokeep_going //xla/service/cpu/tests:cpu_fusion_test
+
+GPU tests: cannot run (no CUDA/GPU) — but see P0-a; some GPU HLO-pass tests are
+hardware-independent (xla/backends/gpu/transforms:priority_fusion_test uses
+hlo_hardware_independent_test_base + gpu_device_info_for_tests and carries no
+requires-gpu tag). If it builds and runs here it is our single best guard for R2.
+
+HLO benchmark:
+    bazel run -c opt //xla/backends/cpu/benchmarks:hlo_benchmark_test -- \
+        --hlo_paths=xla/backends/cpu/benchmarks/hlo/<name>.hlo \
+        --benchmark_filter=all
+  Reports BM_HloModule (execution) and BM_CompileHloModule (JIT compile).
+  Execution time is what we optimise; compile time is the tiebreaker.
+
+  TWO PROPERTIES OF THIS BINARY MAKE THE P5 TUNING LOOP CHEAP (verified in
+  xla/backends/cpu/benchmarks/hlo_benchmark_test.cc):
+    - `--xla_flags=...` (line 64) is appended to XLA_FLAGS by Set_XLA_FLAGS()
+      before the benchmarks run. So cost-model constants can be swept straight
+      from the command line, with NO rebuild and no env juggling.
+    - `--hlo_paths` is a comma-separated list (line 44); every path is
+      registered as its own benchmark in one process (lines 150-168), and
+      google-benchmark runs them sequentially. So a whole sweep point is ONE
+      binary launch, and R5 (no parallel benchmarks) is satisfied by default.
+  Combined, one sweep point looks like:
+    bazel run -c opt //xla/backends/cpu/benchmarks:hlo_benchmark_test -- \
+      --hlo_paths=<a.hlo>,<b.hlo>,... --benchmark_filter=all \
+      --xla_flags=--xla_backend_extra_options=xla_cpu_priority_fusion=true,\
+xla_cpu_pf_dram_bw=20.0
+  `--num_executions` (line 55) is also available.
+
+Dumps / introspection:
+    XLA_FLAGS=--xla_dump_to=/tmp/pf_dump bazel run -c opt ...
+  Gives input HLO, optimized HLO, and per-thunk object files.
+
+Flag mechanism (IMPORTANT, see D4): CPU backend options are keyed off
+debug_options().xla_backend_extra_options() (see xla/service/cpu/cpu_options.cc,
+parsed in xla/debug_options_flags.cc:1507). So both the on/off switch AND the
+cost-model constants can be driven from the command line with NO REBUILD:
+    XLA_FLAGS=--xla_backend_extra_options=xla_cpu_priority_fusion=true,\
+xla_cpu_pf_dram_bw=20.0,...
+  This is the lever that makes the tuning loop (P5) cheap. Use it.
+
+================================================================================
+4. BACKGROUND — WHAT EXISTS TODAY
+================================================================================
+CPU fusion pipeline (xla/service/cpu/cpu_compiler.cc, ~line 1077-1095):
+    CpuInstructionFusion(alias_info, may_duplicate = !use_multi_output_fusion)
+    FusionWrapper(use_experimental_loop_fusion, use_tiled_emitter, tmf)
+    [if multi-output] CpuMultiOutputFusion + TupleSimplifier
+
+CpuInstructionFusion behaviour worth preserving (all in
+xla/service/cpu/cpu_instruction_fusion.cc):
+  - CanBeLoopFused(): the fusible opcode allowlist.
+  - IsExpensive(): per-opcode cheap/expensive classification. Reusable as a
+    cost-model input, not just a veto.
+  - Output fusion: dot+add -> FusionKind::kOutput (CanBeOutputFused). GPU's
+    PriorityFusion has no concept of this; it must survive via ChooseKind and a
+    CanFuse hook.
+  - Small matrix-vector dot fusion (kFusionThresholdBytes = 16KB).
+  - Concatenate vetoes: >8 operands, or minor-dim concat with dim >= 128.
+  - kMaxReductionsInFusion = 5 (compile-time guard, b/419635451).
+  - FusionNodeIndexingEvaluation / CodeDuplicationTooHigh (b/119692968).
+  - instructions_to_skip_: custom fusions, custom-call subcomputations, scatter
+    subcomputations, and subcomputations of ops the experimental elemental
+    emitter handles (BlockSubcomputationFusion).
+  *** CORRECTNESS HAZARD *** ComputeGloballyUnfusible() +
+  IsCoupledReductionShiftExpProducer(): a producer feeding both a max-reduce and
+  the exp-shift subtract of a stable softmax MUST NOT be duplicated — FMA
+  contraction can make the recomputed copy differ by an ulp from the copy the
+  max was taken over, and exp() turns that into inf/nan. PriorityFusion
+  duplicates producers freely by design. This rule must become a HARD VETO in
+  the CPU CanFuse hook, not a cost term. Do not lose it. Add a regression test
+  for it against the new pass before flipping any default.
+
+GPU side, for reference:
+  - xla/backends/gpu/transforms/priority_fusion.{h,cc} — pass + PriorityFusionQueue.
+  - xla/service/gpu/model/gpu_hlo_cost_analysis.h — GpuHloCostAnalysis, derives
+    from xla/service/hlo_cost_analysis.h (HloCostAnalysis). RevisitInstruction()
+    — used by the priority-update loop — lives on the GENERIC base class. Good.
+  - xla/service/gpu/model/combined_gpu_performance_model.h — EstimateRunTimes(),
+    RunTimes{time_unfused, time_fused}, EstimateRunTimeData{exec_time, ...},
+    kKernelLaunchOverhead = 1us (gpu_performance_model_base.h:177).
+
+CPU cost-model raw material that already exists:
+  - xla/service/hlo_cost_analysis.h — generic flops/bytes/transcendentals per op.
+  - xla/service/cpu/parallel_task_assignment.cc — an existing CPU cost heuristic
+    over HloCostAnalysis; read it for calibrated constants and prior art.
+  - xla/backends/cpu/codegen/target_machine_features.h — vector register byte
+    size / count, AVX512 feature bits.
+  - xla/backends/cpu/codegen/cpu_features.h — ISA detection.
+  - xla/service/cost_modelling/op_cost.h — newer generic cost-modelling layer;
+    check whether it is the intended home before adding a parallel one.
+  - xla/backends/cpu/autotuner/cpu_profiler.h — measurement infra, may be useful
+    for calibrating constants against real hardware.
+
+================================================================================
+5. PLAN
+================================================================================
+Each phase has an EXIT GATE. Do not start the next phase until the gate is met.
+Commit at every gate.
+
+--------------------------------------------------------------------------------
+P0. DERISK & BASELINE  (target: first session)
+--------------------------------------------------------------------------------
+P0-a. Establish the build. Find/verify bazel (section 3). Build
+      //xla/service/cpu:cpu_compiler and //xla/backends/cpu/... .
+P0-b. *** THE PIVOTAL EXPERIMENT — DONE 2026-08-16, ANSWER: YES ***
+          bazel test --nokeep_going //xla/backends/gpu/transforms:priority_fusion_test
+          => Build completed successfully (363s cold). PASSED in 0.2s.
+      No CUDA, no GPU, no requires-gpu tag. 39 test cases / 1677 lines.
+      CONSEQUENCE: R2 has a real automated guard, so the refactor-first ordering
+      (P1 -> P2 -> P3 -> P4 -> P5) stands. Run this test after EVERY commit that
+      touches shared code; it is the regression gate for "GPU is unchanged".
+      It is cheap (0.2s once built) — there is no excuse for skipping it.
+      At P2, also sweep for other GPU HLO-pass tests that run here (the model/
+      and fusion-analysis tests are good candidates) to widen the guard.
+P0-c. Baseline benchmarks. Set up the harness described in section 7, including
+      the NOISE FLOOR measurement (baseline vs. baseline). Record the numbers in
+      section 9. Everything later is measured against this.
+GATE: build works; P0-b answered and recorded; baseline + noise floor committed.
+
+--------------------------------------------------------------------------------
+P1. EXTRACT PriorityFusionBase  (backend-neutral, GPU still the only user)
+--------------------------------------------------------------------------------
+New files: xla/hlo/transforms/priority_fusion_base.{h,cc}   [DECIDED, D7]
+  New cc_library "priority_fusion_base" in xla/hlo/transforms/BUILD. Top level
+  of that dir (peer of defuser.cc / bfloat16_propagation.cc), not one of the
+  collectives/ expanders/ simplifiers/ subdirs — none of them fit.
+  Note the asymmetry this creates: the base lives in xla/hlo/transforms/ while
+  the thing it generalises (xla/service/instruction_fusion.{h,cc}) is still in
+  xla/service/. That is fine — hlo/transforms is where backend-neutral HLO
+  passes are migrating — but call it out in the upstream CL description so a
+  reviewer doesn't read it as an accident.
+
+What moves into the base (this is the genuinely generic ~40% of the GPU queue):
+  - The priority queue: std::map<pair<Priority,unique_id>, HloInstruction*> plus
+    the reverse_map_ index; Priority = absl::Duration.
+  - Seeding from MakeInstructionPostOrder, skipping parameters / tuples / GTEs /
+    zero-user / non-fusible instructions.
+  - DequeueNextProducer() and the main RunImpl loop.
+  - The deferred to_update_priority_ set and UpdatePriorities(), including
+    HloCostAnalysis::RevisitInstruction() (already on the generic base class).
+  - CanFuseCached() two-level cache + InvalidateCaches().
+  - CanFuseWithAllNonBitcastUsers().
+  - HloDfsReachability + OperandReachableFromProducer().
+  - The optional thread-pool fan-out in ComputePriorities().
+  - Fuse(): the create-or-merge HLO surgery.
+  - "Fuse all small constants at the very end" epilogue.
+
+Virtual hooks the backend fills in (starting proposal — refine against the two
+real users, don't gold-plate):
+    // queue-level
+    virtual bool IsFusible(const HloInstruction&) = 0;
+    virtual bool IsFusibleBitcast(const HloInstruction&);        // default impl
+    virtual FusionDecision CanFuse(producer, consumer) = 0;      // uncached
+    virtual absl::StatusOr<Priority> EstimateBenefit(
+        producer, absl::Span<HloInstruction* const> consumers) = 0;
+    virtual absl::Status PrimeCostModel(HloInstruction*);         // no-op default
+    virtual void InvalidateBackendCaches(HloInstruction*);        // no-op default
+    // pass-level
+    virtual std::unique_ptr<QueueBase> CreateQueue(HloComputation*) = 0;
+    virtual HloInstruction::FusionKind ChooseKind(producer, consumer) = 0;
+    virtual FusionDecision CanFuseConstant(constant, user) = 0;
+    virtual bool ShouldFuseConstantEagerly(const HloInstruction*);
+    virtual void OnFusionCreated(fusion, producer, consumer);
+
+Explicitly NOT generalised in P1 (keep as GPU-side overrides/scaffolding):
+  - Multi-output fusion (preferred_consumer_, Triton MOF). Base exposes
+    `virtual std::optional<HloInstruction*> FindPreferredConsumer(producer)`
+    defaulting to nullopt; the MOF branches in the loop stay but are inert for
+    CPU. CPU has its own separate CpuMultiOutputFusion pass — don't entangle.
+  - The incremental priority update (operands_to_removed_consumers_runtimes_,
+    ComputeRuntimesOfRemovedConsumers) — it is welded to GpuPerformanceModelCache.
+    Put it behind a hook GPU overrides; CPU recomputes from scratch. This is the
+    single biggest entanglement; resist the urge to generalise it in P1.
+  - Triton block-level parameters / GpuBackendConfig — via OnFusionCreated.
+  - FusionProcessDumpProto (lives in xla/service/gpu, has a gpu_device_info
+    field). Do NOT move the proto. Define a tiny virtual FusionLogger observer
+    interface in the base; GPU implements it wrapping the proto; CPU passes
+    nullptr. Moving the proto drags in fusion_process_dump.cc and the
+    visualiser tool — out of scope.
+
+ABSTRACTION KILL CRITERIA (D8) — check these continuously during P1/P2:
+  The base must own the LOOP AND THE INVARIANTS; hooks must ANSWER QUESTIONS
+  ("can these fuse?", "what is this worth?", "what kind of fusion is this?").
+  The moment a hook exists so a backend can MUTATE queue state, the abstraction
+  has failed: the base no longer owns the invariant, and you have coupling
+  without safety. Concrete tripwires:
+    - hook count exceeds ~10;
+    - any hook takes the queue, the priority map, or the reachability map as a
+      parameter, or is documented as "call this before/after X or state goes
+      stale";
+    - the CPU implementation needs a hook that exists only to no-op out a
+      GPU-shaped step;
+    - explaining the control flow to a reviewer requires a diagram.
+  If tripped: fall back, in order of preference, to (a) sharing only the queue
+  and leaving each backend its own pass, or (b) not sharing at all. Both are
+  legitimate outcomes; record which one and why. Do not defend the base class
+  past the point where it pays for itself.
+
+GATE: xla/hlo/transforms/priority_fusion_base.{h,cc} exists, compiles, has no
+      GPU includes (grep the include list to prove it), nothing else changed,
+      and the kill criteria above are all still green.
+
+--------------------------------------------------------------------------------
+P2. RE-POINT XLA:GPU AT THE BASE  (behaviour-preserving)
+--------------------------------------------------------------------------------
+gpu::PriorityFusion becomes a subclass; gpu::PriorityFusionQueue becomes the
+queue subclass. Target: priority_fusion.cc shrinks to the GPU-specific parts
+(IsFusible, Triton CanFuse, CombinedGpuPerformanceModel wiring, MOF, block-level
+params, dump proto, ChooseKind).
+GATE: - If P0-b said YES: //xla/backends/gpu/transforms:priority_fusion_test
+        passes, plus whatever other GPU HLO-pass tests run here.
+      - Always: a written side-by-side inspection note in the commit message
+        enumerating every behavioural decision point and where it now lives.
+      - Commit. This is a pure refactor; keep it separate from all CPU work so
+        it is trivially revertable and independently upstreamable.
+
+--------------------------------------------------------------------------------
+P3. CPU COST MODEL
+--------------------------------------------------------------------------------
+DECIDED (D6): build our own abstraction on top of HloCostAnalysis, exactly the
+way GpuHloCostAnalysis does. Do NOT try to fit this into
+xla/service/cost_modelling/op_cost.h.
+
+New files:
+  xla/backends/cpu/model/cpu_hlo_cost_analysis.{h,cc}   (+ test)
+  xla/backends/cpu/model/cpu_performance_model.{h,cc}   (+ test)
+
+CpuHloCostAnalysis : public HloCostAnalysis — mirror the GpuHloCostAnalysis
+shape (xla/service/gpu/model/gpu_hlo_cost_analysis.h). Useful substrate the base
+class already gives us for free:
+  - Options::per_second_rates / min_latencies_seconds, keyed by kFlopsKey,
+    kTranscendentalsKey, kBytesAccessedKey, with setters
+    set_flops_per_second() / set_transcendentals_per_second() /
+    set_bytes_per_second() (hlo_cost_analysis.h:395-450). This is a plain
+    single-rate roofline — enough to bootstrap, NOT enough for the cache-tier
+    model, which lives in cpu_performance_model on top.
+  - Options::count_multiple_input_accesses — relevant for broadcast-with-reuse,
+    which behaves very differently on CPU than GPU. Decide it deliberately.
+  - kReserved0Key is reserved for subclass use and gets the fast-path treatment.
+Overrides to plan for (mirroring the GPU list):
+  - HandleElementwiseOp: CPU per-opcode cost. CpuInstructionFusion::IsExpensive
+    (cpu_instruction_fusion.cc:173-345) is an already-curated cheap/expensive
+    classification — promote it from a boolean veto into the FLOP/transcendental
+    weights here. That table is the single best existing source of CPU op costs.
+  - HandleCustomCall: on CPU, dots/convs are frequently rewritten to oneDNN or
+    XNNPACK custom calls before fusion runs (LibraryRewriter in cpu_compiler.cc).
+    These are opaque and must be costed, not ignored, or the model will
+    mis-price everything around them.
+  - FusionParameterReadBytes / FusionCalculateUtilizations: needed for the
+    duplication accounting.
+  - A ProducerConsumerMergedTooLarge / IrSize analogue: GPU has this on the cost
+    analysis; CPU today has the equivalent in FusionNodeIndexingEvaluation.
+    Pick one home and be consistent — prefer keeping the existing CPU one in the
+    CanFuse veto for P4, and only migrate it if the cost model needs the number.
+
+cpu_performance_model interface mirrors the GPU one so the base's
+EstimateBenefit hook is trivial:
+    struct CpuEstimateRunTimeData {
+      absl::Duration exec_time;
+      int64_t flops, bytes_read, bytes_written;
+      int64_t transcendentals;
+    };
+    struct RunTimes { absl::Duration time_unfused, time_fused; };
+
+Model shape (physically motivated, NOT a black box — see D3):
+    exec_time = max(compute_time, memory_time) + per_thunk_overhead
+    compute_time = flops / (threads * vector_lanes * ipc * freq)
+                   + transcendentals * transcendental_cost
+    memory_time  = bytes / effective_bandwidth(working_set_bytes)
+  where effective_bandwidth is a step function over L1 / L2 / LLC / DRAM.
+
+  time_unfused = producer + sum(consumers) + producer's output write + each
+                 consumer's read of it + n_thunk * overhead
+  time_fused   = fused compute (producer's compute counted once per consumer it
+                 is duplicated into) with the intermediate buffer's traffic
+                 removed.
+
+CPU-specific effects the GPU model does not have — these are where the win is:
+  - Cache hierarchy. Fusing away an intermediate that already fits in L2 buys
+    almost nothing; fusing away one that exceeds LLC buys a lot. The
+    bandwidth-vs-working-set step function is the main mechanism for this and is
+    probably the most important single term in the model.
+  - Vectorisation loss. Fusing gather / dynamic-slice / minor-dim concatenate
+    into a loop can defeat the vectoriser. Model as a multiplier on the fused
+    compute time, seeded from the existing hard vetoes (section 4).
+  - No 1us kernel-launch overhead. CPU thunk dispatch is much cheaper; the
+    per-thunk constant should start small (order 100ns-1us including parallel
+    loop dispatch) and be one of the tuned constants.
+  - Thread-pool parallelism: intra-op thread count and how fusion changes the
+    parallelisable unit (see ParallelTaskAssignment).
+  - Code bloat -> compile time and I-cache. Keep the existing
+    FusionNodeIndexingEvaluation guard; consider a soft cost term too.
+
+Inputs: HloCostAnalysis for flops/bytes/transcendentals; TargetMachineFeatures
+for vector width; cpu_features.h for ISA; module config for thread count.
+
+*** Every constant must be a named field of a CpuCostModelOptions struct,
+    overridable from xla_backend_extra_options at runtime (D4). No magic numbers
+    inline. This is what makes P5 cheap. ***
+
+GATE: unit tests for the model (monotonicity + a handful of hand-computed
+      cases); it compiles standalone; committed.
+
+--------------------------------------------------------------------------------
+P4. CPU PRIORITY FUSION PASS  (flag-gated, default OFF)
+--------------------------------------------------------------------------------
+New files: xla/backends/cpu/transforms/cpu_priority_fusion.{h,cc} (+ test).
+  - Subclass PriorityFusionBase; wire in the P3 model.
+  - Port EVERY veto from section 4 into the CPU CanFuse/IsFusible hooks. Work
+    through that list item by item and tick them off in the commit message.
+    The softmax duplication rule is a correctness item, not a perf item.
+  - ChooseKind must reproduce kOutput for dot+add.
+  - Register in cpu_compiler.cc as an alternative to CpuInstructionFusion,
+    selected by options::UsePriorityFusion(config) reading
+    xla_backend_extra_options key "xla_cpu_priority_fusion". Default OFF.
+  - CpuInstructionFusion and its tests stay untouched. This is the clean answer
+    to R3: the old pass keeps its old tests; the new pass gets a new test file.
+
+GATE: whole CPU suite green with the flag OFF (must be trivially true);
+      the new pass's own unit tests pass; commit.
+
+--------------------------------------------------------------------------------
+P5. TURN IT ON, THEN TUNE
+--------------------------------------------------------------------------------
+P5-a. Run the CPU suite with the flag ON:
+        bazel test --nokeep_going //xla/backends/cpu/... \
+          --test_env=XLA_FLAGS=--xla_backend_extra_options=xla_cpu_priority_fusion=true
+      (verify first that XLA_FLAGS reaches tests this way; if not, find the
+      right mechanism before concluding anything).
+      Triage every failure into: (i) real bug in the new pass -> fix;
+      (ii) genuinely overfit test -> document per R3; (iii) missing veto ->
+      port it. Do not touch tests to make them pass.
+P5-b. Benchmark sweep with the flag ON vs OFF, full protocol (section 7).
+P5-c. Tuning loop. Because the constants are runtime flags (D4), each iteration
+      is a benchmark run, not a rebuild. Suggested order:
+        1. Sweep one constant at a time over the fast benchmark subset; watch
+           the geomean and the worst regression, not just the mean.
+        2. Coordinate descent over the constants once the single-constant
+           sensitivities are known.
+        3. Confirm any candidate on the FULL suite before believing it.
+      For every candidate that looks like a win, diff the optimized HLO
+      (--xla_dump_to) against baseline and explain WHICH fusion decision changed
+      and why it helped. An unexplained win on 30 benchmarks is overfitting.
+      Commit each confirmed win with the numbers in the message.
+P5-d. When the geomean win is solid and the suite is green, propose flipping the
+      default. That is a user decision, not an agent decision — ask.
+
+GATE: documented geomean speedup, per-benchmark table, compile-time delta,
+      green test suite, explanation of the mechanism behind the win.
+
+================================================================================
+6. DESIGN NOTES
+================================================================================
+D1. Why a shared base at all: the queue/worklist/priority-update machinery is
+    subtle (deferred updates, cache invalidation, reachability, constants last)
+    and getting it wrong is silent. Sharing it means CPU inherits GPU's years of
+    bug fixes. The cost model is the part that must differ.
+D2. Roughly 40% of GPU's PriorityFusionQueue is generic. Do not chase 100%.
+    Triton, tiling, MOF, and the incremental-runtime cache are GPU's problem.
+D3. Cost model: physically-motivated with named constants, NOT a black-box
+    optimisation target. Reasons: (a) it must be debuggable when a benchmark
+    regresses — you need to point at a term; (b) 33 benchmarks is far too small
+    a sample to fit an opaque model without overfitting; (c) it must generalise
+    to workloads not in the suite. GPU took the same approach (plausible numbers,
+    lightly refined) and it works. Tuning the constants IS an optimisation
+    problem, and P5-c treats it as one — but over ~8 interpretable knobs, not
+    over an arbitrary function.
+D4. Constants as runtime flags via xla_backend_extra_options. This decouples the
+    tuning loop from the build and is the difference between a 10-minute and a
+    90-minute iteration. Set this up in P3, not later.
+D5. Flag-gate and keep the old pass. Enables A/B benchmarking in one binary,
+    keeps R3 satisfiable, and makes the change revertable.
+
+================================================================================
+7. BENCHMARK PROTOCOL
+================================================================================
+HARNESS: ./pf_bench.py at the repo root. BUILT AND WORKING (2026-08-16).
+
+    bazel build -c opt //xla/backends/cpu/benchmarks:hlo_benchmark_test   # once
+    ./pf_bench.py run --tag <name> --set fast --reps 7 [--xla-flags=...]
+    ./pf_bench.py compare --base <tag> --cand <tag>
+
+  Results land in pf_results/<tag>/rep*.json (+ meta.json recording git sha,
+  flag string and benchmark list). Sets: fast (8 benchmarks), full (all 37 in
+  hlo/), huge (huge_hlo/), all.
+
+  Properties that matter:
+  - Invokes bazel-bin/.../hlo_benchmark_test DIRECTLY with
+    --hlo_paths_absolute. No bazel lock per run, and build time can never land
+    inside a measurement. Rebuild explicitly after any code change.
+  - One OS process per rep. Repetitions inside a single process would share a
+    warmed JIT and allocator state and would understate real variance.
+  - Benchmarks within a launch run sequentially by construction => R5 holds.
+    Never run two invocations concurrently, and do not build while measuring.
+  - Aborts / waits if the 1-minute load average is above 4.0. A loaded machine
+    silently poisons every number.
+  - Reports real_time AND cpu_time. The CPU backend uses a thread pool, so a
+    "win" that is really just extra parallelism shows up as the two diverging.
+  - compare prints per-benchmark speedup, GEOMEAN and WORST, for execution and
+    compile separately.
+
+  Timing: the fast set is ~76s per rep, so a 7-rep tag is ~9 minutes and a
+  baseline/candidate pair is ~18 minutes. Cheap enough to run per iteration.
+
+*** MEASURED NOISE FLOOR (2026-08-16, fast set, ./pf_noise.py bootstrap) ***
+
+Same-config vs same-config geomean deviation from 1.000, by rep count. A change
+must EXCEED the p99 column to be a result rather than noise:
+
+    reps/tag   p50 dev   p90 dev   p99 dev  =>  detection threshold
+        1        1.06%     2.56%     3.96%      4.0%
+        2        0.75%     1.81%     2.80%      2.8%
+        3        0.66%     1.59%     2.53%      2.5%
+        4        0.54%     1.30%     1.99%      2.0%
+        5        0.49%     1.18%     1.83%      1.8%
+        7        0.39%     0.94%     1.47%      1.5%
+
+WORKING RULES:
+  - 7 reps (~9 min/tag) for any decision or commit. Threshold: 1.5% geomean.
+  - 3 reps (~4 min/tag) for quick triage only. Threshold: 2.5% geomean.
+  - Diminishing returns past 5 reps; going beyond 7 is rarely worth the time.
+  - PER-BENCHMARK numbers are much noisier than the geomean: same-vs-same ranged
+    0.973x-1.018x (exec) and 0.959x-1.018x (compile) at 7 reps. So a
+    single-benchmark claim needs ~3% (exec) / ~5% (compile). TRUST THE GEOMEAN,
+    DISTRUST INDIVIDUAL BENCHMARKS. This is why the geomean is the ranking
+    metric in the first place.
+  - The three sub-millisecond benchmarks (layer_norm 0.14ms, sum_axis 0.24ms,
+    mean_axis 0.25ms) carry 10-15% within-tag spread and are substantially
+    measuring harness overhead. They stay in the FULL suite but consider
+    dropping them from the iteration set so three toy cases stop outvoting
+    resnet50 and gemma3 in an 8-benchmark geomean.
+
+DO NOT PIN (tested and rejected). `--pin` exists in pf_bench.py, but:
+  - It does NOT reduce variance. Bootstrap thresholds are identical to within
+    measurement error (1.8% pinned vs 1.5% unpinned at 7 reps). The NUMA/SMT
+    variance hypothesis was tested and is WRONG; the run-to-run spread is
+    intrinsic, not placement jitter.
+  - It substantially CHANGES the operating point, so pinned numbers are not
+    comparable to unpinned ones and are not what users get by default.
+  Keep every comparison unpinned. `--pin` is retained only as a diagnostic.
+
+SIDE FINDING, unrelated to fusion, worth someone's time: confining
+gemma3_1b_flax_call to a single NUMA node makes it 1.55x FASTER (128.7ms ->
+83.2ms), while dlrm gets 1.38x SLOWER (8.5ms -> 11.8ms) and layer_norm 1.58x
+slower. XLA:CPU's thread-pool/NUMA behaviour is leaving a lot on the table for
+at least one real workload. Not this project — do not chase it here.
+
+FAST SUBSET (use for iteration; chosen for fusion-sensitivity and coverage —
+revise once you have baseline data):
+    gemma3_1b_flax_call.hlo
+    dlrm_keras_jax_f32_train_step.hlo
+    resnet50_keras_jax_f32.hlo
+    layer_norm_1x4096x768_bf16.hlo
+    mha_block_1x12x128x64_bf16.hlo
+    sum_axis_1x4096x1024_bf16.hlo
+    mean_axis_1x4096x1024_bf16.hlo
+    jax.b380442861.hlo
+FULL SUITE: everything under xla/backends/cpu/benchmarks/hlo/. Run at phase
+gates only. huge_hlo/* are slow and memory-hungry — milestone runs only.
+
+Ranking: execution-time geomean first; compile time is the tiebreaker. A change
+that wins on geomean but badly regresses a single benchmark needs the regression
+explained before it is accepted.
+
+================================================================================
+8. DECISION LOG   (append; never rewrite history here)
+================================================================================
+2026-08-15  Plan drafted. Ordering P1->P2->P3->P4->P5 is CONDITIONAL on P0-b
+            (whether the GPU priority_fusion_test runs on this box). If it does
+            not, invert to cost-model-and-prototype-first. Rationale in P0-b.
+2026-08-15  MOF, Triton, incremental-runtime-cache and the fusion dump proto are
+            explicitly out of scope for the shared base (P1).
+2026-08-16  D6 (user decision): ignore xla/service/cost_modelling/op_cost.h;
+            build a CpuHloCostAnalysis on top of HloCostAnalysis, mirroring
+            GpuHloCostAnalysis. Q4 closed.
+2026-08-16  Q1/Q5/Q6 answered — see section 10. Benchmark harness is far cheaper
+            than assumed: hlo_benchmark_test takes --xla_flags and a list of
+            --hlo_paths, so a sweep point is one launch with no rebuild.
+            Section 7's harness should be built around that, not around
+            per-benchmark bazel invocations.
+2026-08-16  P0-b resolved YES (Q2). Refactor-first ordering P1->P2->P3->P4->P5
+            confirmed; GPU regression gate is real and costs 0.2s.
+2026-08-16  D7 (user decision): shared base goes in xla/hlo/transforms/.
+2026-08-16  D8: the shared base is worth building, but it is on probation. See
+            the ABSTRACTION KILL CRITERIA in P1. If the hook count blows past
+            ~10, or any hook exists to let a backend mutate queue state rather
+            than answer a question, STOP and fall back to sharing only the
+            queue, or to not sharing at all. Sharing is a means to correctness,
+            not the goal; do not defend it past the point where it pays.
+
+================================================================================
+9. PROGRESS LOG   (append newest at the bottom; include commit SHAs)
+================================================================================
+2026-08-15  Plan written. No code yet.
+2026-08-16  P0-a: bazel 8.7.0 confirmed working, 224 cores / 944 GB RAM.
+            P0-b: //xla/backends/gpu/transforms:priority_fusion_test builds and
+                  PASSES with no CUDA (363s cold, 0.2s run, 39 cases).
+            Q1/Q2/Q3/Q4/Q5/Q6 all answered — section 10. No code yet.
+            Still owed: P0-c baseline + noise floor.
+2026-08-16  P0-c DONE. Built ./pf_bench.py (run/compare) and ./pf_noise.py
+            (bootstrap). Measured baseline-a/-b and pinned-a/-b, 7 reps each on
+            the fast set. Noise floor and rep-count table in section 7;
+            absolute baselines above. Tested and REJECTED NUMA pinning as a
+            variance fix — it does not reduce noise and it moves the operating
+            point. P0 gate met; ready for P1.
+
+BASELINE NUMBERS (P0-c, 2026-08-16, unpinned, 7 reps, median)
+  Recorded in pf_results/baseline-a and pf_results/baseline-b. Noise floor
+  table is in section 7. Fast-set medians (exec ms / compile ms):
+      gemma3_1b_flax_call             128.7  / 1180.6
+      resnet50_keras_jax_f32           22.3  /  163.0
+      dlrm_keras_jax_f32_train_step     8.5  /  198.7
+      jax.b380442861                    2.31 /   40.5
+      mha_block_1x12x128x64_bf16        0.358/   57.4
+      mean_axis_1x4096x1024_bf16        0.258/    2.93
+      sum_axis_1x4096x1024_bf16         0.244/    2.84
+      layer_norm_1x4096x768_bf16        0.141/    4.31
+  full suite:  NOT YET RUN — do this before P4 lands, so there is a full-suite
+               reference to compare the flag-on run against.
+
+================================================================================
+10. OPEN QUESTIONS
+================================================================================
+Q1. [ANSWERED 2026-08-16] Yes. bazel 8.7.0 on PATH, 224 cores / 944 GB RAM.
+Q2. [ANSWERED 2026-08-16] YES — builds and passes with no CUDA/GPU. 363s cold
+    build, 0.2s to run, 39 test cases. Phase ordering P1->P2->... confirmed.
+    This test is now the standing regression gate for R2.
+Q3. [ANSWERED 2026-08-16] xla/hlo/transforms/ (user decision). See D7 in P1.
+Q4. [ANSWERED 2026-08-16] Ignore xla/service/cost_modelling/op_cost.h. Build our
+    own abstraction on top of HloCostAnalysis the way GpuHloCostAnalysis does.
+    Folded into P3 as D6.
+Q5. [ANSWERED 2026-08-16] XLA_FLAGS reaches tests fine — it is already used that
+    way by existing targets (xla/pjrt/se/BUILD:318,
+    xla/backends/cpu/benchmarks/hlo_test_suite.bzl:47,
+    xla/tests/build_defs.bzl:286) via the BUILD `env` attr, and --test_env is
+    the same mechanism. Caveat to verify at P5-a: tests that build DebugOptions
+    explicitly rather than from the default flags will not see it.
+Q6. [ANSWERED 2026-08-16] Barely interacts. CpuMultiOutputFusion
+    (xla/service/cpu/cpu_multi_output_fusion.h) is a SEPARATE pass on the
+    generic MultiOutputFusion base that runs AFTER fusion. Priority fusion needs
+    no MOF support of its own — which is why P1 can leave GPU's MOF machinery
+    inert for CPU. The one real coupling: today CpuInstructionFusion is
+    constructed with may_duplicate=!use_multi_output_fusion (cpu_compiler.cc:
+    ~1081). Under priority fusion, duplication is a cost-model outcome rather
+    than a constructor flag, so the equivalent is a large duplication penalty
+    (or a hard veto) when MOF is enabled. Decide this explicitly in P4.
+================================================================================
