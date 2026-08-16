@@ -1,13 +1,12 @@
 ================================================================================
 PROBLEM.txt — Adopt XLA:GPU's PriorityFusion mechanism for XLA:CPU
 ================================================================================
-STATUS:    P2 COMPLETE. gpu::PriorityFusion is now a subclass of
-           PriorityFusionBase; priority_fusion.cc is 1412 -> 942 lines.
-           priority_fusion_test (39 cases) and softmax_rewriter_triton_test
-           both pass. Kill criteria re-checked at the real hook count: D14.
-           NEXT ACTION: P3 — the CPU cost model
-           (xla/backends/cpu/model/cpu_hlo_cost_analysis + cpu_performance_model),
-           with every constant a named, flag-overridable field (D4).
+STATUS:    P3 COMPLETE. xla/backends/cpu/model/{cpu_hlo_cost_analysis,
+           cpu_performance_model}.{h,cc} + tests exist and pass. All 10 model
+           constants are runtime flags (D4); see CpuCostModelOptions.
+           NEXT ACTION: P4 — xla/backends/cpu/transforms/cpu_priority_fusion,
+           flag-gated OFF, porting EVERY veto from section 4 (the softmax
+           duplication rule is a CORRECTNESS item, not a perf item).
 UPDATED:   2026-08-16
 BRANCH:    pf-cpu
 BASE SHA:  75216e7027
@@ -638,6 +637,33 @@ explained before it is accepted.
             the P2 gate, when the GPU subclass is real and the count is known
             to be final rather than predicted. If P2 needs even one hook that
             mutates queue state, fall back to D8 option (a).
+2026-08-16  D15: count_multiple_input_accesses = false for the CPU cost
+            analysis. HloCostAnalysis can either count an input read N times as
+            N reads or as one. On CPU the second and later reads of a buffer
+            that was just touched are cache hits, and the performance model's
+            bandwidth step function already prices small working sets as fast;
+            counting them again would penalise broadcast-with-reuse twice.
+            Chosen deliberately, as the plan asked. Revisit if a benchmark
+            regresses on a broadcast-heavy graph.
+2026-08-16  D16: the plan's worry about opaque oneDNN/XNNPACK custom calls is
+            moot. LibraryRewriter does not emit custom CALLS -- it emits
+            kFusion with FusionKind::kCustom wrapping a real kDot/kConvolution
+            (library_rewriter.cc:72), which HloCostAnalysis costs correctly by
+            walking the fused computation. What DID need fixing is that
+            HloCostAnalysis writes -1 ("unknown") for an unrecognised custom
+            call, and summing -1 into a fusion's properties can make a fusion
+            look free. CpuHloCostAnalysis::HandleCustomCall replaces that with
+            a shape-derived memory-bound estimate.
+2026-08-16  D17: the CPU model is NOT a rescaled GPU model. Its distinguishing
+            term is EffectiveBandwidth(working_set), a step function over
+            L2 / LLC / DRAM. That is what encodes "fusing away an intermediate
+            that already fits in cache buys almost nothing, fusing away one
+            that spills to DRAM buys a lot", which is the main CPU-specific
+            effect the project is betting on. Second CPU-specific term:
+            thunk_overhead_ns defaults to 300ns, not GPU's 1us kernel launch.
+            Third: vectorization_penalty, a multiplier on fused compute when
+            the producer is a gather / dynamic-slice / minor-dim concatenate,
+            seeded from the existing hard vetoes.
 2026-08-16  D13: P2 found a real bug in the D10 plan, via the GPU test.
             HloInstruction::unique_id() CHECK-fails once the instruction has
             been detached from its computation (parent_ == nullptr), which is
@@ -704,6 +730,14 @@ explained before it is accepted.
             //xla/backends/gpu/autotuner:fission_backend all still build.
             One real bug found and fixed along the way: D13. Kill criteria
             re-checked: D14 — keeping the base.
+            Commit 8f5384c331.
+2026-08-16  P3 DONE. xla/backends/cpu/model/ created with
+            cpu_hlo_cost_analysis (6 tests) and cpu_performance_model
+            (11 tests). All pass. Model shape and its three CPU-specific terms:
+            D17. count_multiple_input_accesses decision: D15. Custom-call
+            finding: D16. Every constant is reachable from the command line as
+            --xla_backend_extra_options=xla_cpu_pf_<name>=<value>; the key
+            names are the k*Key constants on CpuCostModelOptions.
 
 BASELINE NUMBERS (P0-c, 2026-08-16, unpinned, 7 reps, median)
   Recorded in pf_results/baseline-a and pf_results/baseline-b. Noise floor
