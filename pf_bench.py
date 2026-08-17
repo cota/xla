@@ -63,7 +63,36 @@ FAST_SET = [
 ]
 
 
-def hlo_paths(which):
+def hlo_paths(which, explicit=None, listfile=None):
+    """Resolve the benchmark set.
+
+    `explicit` (absolute or relative paths) and `listfile` (a file with one path
+    per line, blank lines and #-comments ignored) take precedence over `which`.
+    They exist so HLOs that live OUTSIDE this repo -- private models that cannot
+    be committed or shared -- can be measured with the same protocol, and never
+    get copied into the tree. Paths are passed straight through to the benchmark
+    binary via --hlo_paths_absolute.
+    """
+    collected = []
+    if listfile:
+        for line in pathlib.Path(listfile).read_text().splitlines():
+            line = line.split("#", 1)[0].strip()
+            if line:
+                collected.append(pathlib.Path(line).expanduser().resolve())
+    if explicit:
+        collected += [pathlib.Path(x).expanduser().resolve() for x in explicit]
+    if collected:
+        stems = [p.stem for p in collected]
+        dupes = {x for x in stems if stems.count(x) > 1}
+        if dupes:
+            raise SystemExit(
+                f"duplicate benchmark names {sorted(dupes)}: results are keyed "
+                "by file stem, so two files with the same name would collide")
+        missing = [p for p in collected if not p.exists()]
+        if missing:
+            raise SystemExit(f"missing HLO files: {missing}")
+        return collected
+
     if which == "fast":
         paths = [HLO_DIR / f"{n}.hlo" for n in FAST_SET]
     elif which == "full":
@@ -104,7 +133,7 @@ def run(args):
             f"{BINARY} not found. Run:\n"
             "  bazel build -c opt //xla/backends/cpu/benchmarks:hlo_benchmark_test"
         )
-    paths = hlo_paths(args.set)
+    paths = hlo_paths(args.set, args.hlo, args.hlo_list)
     outdir = RESULTS / args.tag
     outdir.mkdir(parents=True, exist_ok=True)
 
@@ -118,6 +147,7 @@ def run(args):
             ["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True, text=True
         ).stdout.strip(),
         "benchmarks": [p.stem for p in paths],
+        "hlo_paths": [str(p) for p in paths],
     }
     (outdir / "meta.json").write_text(json.dumps(meta, indent=2))
 
@@ -226,6 +256,12 @@ def main():
     r = sub.add_parser("run", help="take a measurement")
     r.add_argument("--tag", required=True)
     r.add_argument("--set", default="fast", choices=["fast", "full", "huge", "all"])
+    r.add_argument("--hlo", nargs="+", metavar="PATH",
+                   help="absolute path(s) to .hlo files anywhere on disk; "
+                        "overrides --set. For HLOs outside this repo.")
+    r.add_argument("--hlo-list", dest="hlo_list", metavar="FILE",
+                   help="file with one HLO path per line (# comments allowed); "
+                        "overrides --set.")
     r.add_argument("--reps", type=int, default=5)
     r.add_argument("--xla-flags", dest="xla_flags", default="")
     r.add_argument("--pin", type=int, default=None, metavar="NUMA_NODE",

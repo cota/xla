@@ -828,12 +828,14 @@ explained before it is accepted.
               - producers with several consumers, so duplication trade-offs are
                 exercised;
               - NOT dominated by dot/conv/sort.
-            ACTION: the harness takes arbitrary paths --
-                ./pf_bench.py run --tag <name> --set fast --reps 7 ...
-              reads from xla/backends/cpu/benchmarks/hlo/; for HLOs outside the
-              repo, pass them via the binary's --hlo_paths_absolute
-              --hlo_paths=<abs,paths> (pf_bench.py already does this). So a
-              private HLO can be measured WITHOUT being shared or committed.
+            ACTION: pf_bench.py now takes explicit paths, so HLOs OUTSIDE the
+              repo (private models that cannot be committed or shared) are
+              measured with the identical protocol and never enter the tree:
+                  ./pf_bench.py run --tag T --reps 3 --hlo /abs/a.hlo /abs/b.hlo
+                  ./pf_bench.py run --tag T --reps 3 --hlo-list /abs/list.txt
+              Both override --set. meta.json records the full paths. Results are
+              keyed by FILE STEM, so two inputs with the same basename are
+              rejected rather than silently merged.
               Re-run the P5 comparison (full-off vs full-csp1) and the D47
               comparison (full-off vs full-off-cap15) on such a set before
               concluding anything about priority fusion's value in general.
