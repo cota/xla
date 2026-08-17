@@ -786,6 +786,60 @@ explained before it is accepted.
             the P2 gate, when the GPU subclass is real and the count is known
             to be final rather than predicted. If P2 needs even one hook that
             mutates queue state, fall back to D8 option (a).
+2026-08-17  D48: *** A CLARIFICATION I SHOULD HAVE MADE EARLIER, AND A REAL
+            LIMITATION OF THE WHOLE MEASUREMENT PROGRAMME. ***
+            EVERY comparison in this file has fusion ON BOTH SIDES. The
+            baseline tag "full-off" runs CpuInstructionFusion; it is not an
+            unfused build. So every number here -- 1.054x, 1.089x, and D47's
+            "cap15 reproduces 80%" -- measures the DELTA BETWEEN TWO FUSION
+            STRATEGIES, not the value of fusion.
+            "Priority fusion buys little on this suite once partitioning is
+            accounted for" is supported. "Fusion buys little" is NOT supported
+            by anything measured here and is almost certainly false.
+            MEASUREMENT ADDED to establish the scale: tag full-nofusion, run
+            with --xla_disable_hlo_passes=fusion. Whatever that costs is the
+            size of the pie; the strategy delta should be read as a fraction of
+            it.
+2026-08-17  D49: THE BENCHMARK SUITE MAY SIMPLY NOT BE FUSION-SENSITIVE, and
+            this is now the most likely explanation for the flat results --
+            more likely than "the cost model is wrong", though both can be
+            true. Two independent reasons to believe it:
+              1. PRECEDENT IN THIS FILE. R-11: the 5-benchmark fast set
+                 reported 1.000x for a config the 34-benchmark suite scores at
+                 1.054x. A sample that cannot see an effect reports no effect.
+                 That already happened once here and cost three tuning rounds.
+              2. COMPOSITION. The suite is heavy on workloads whose time is
+                 dominated by things fusion cannot touch: dots and convolutions
+                 that go to oneDNN/XNNPACK/Eigen library calls (gemma*, dlrm,
+                 resnet50, xnn.*_dots, depthwise_conv), sorts and topk
+                 (argsort, sort_full, topk_logits), and sub-millisecond toys
+                 that are overhead-dominated (sum_axis, mean_axis, layer_norm).
+                 Fusion's mechanism -- eliminating materialised intermediates
+                 between elementwise producers and consumers -- has little to
+                 work with in most of those.
+            WHAT A FUSION-SENSITIVE WORKLOAD LOOKS LIKE, for choosing better
+            HLOs (user has non-shareable ones, 2026-08-17):
+              - long chains of ELEMENTWISE ops, not library ops;
+              - the intermediates between them must be LARGE -- ideally past
+                the last level cache, since that is where removing a
+                round trip actually costs DRAM bandwidth (this is precisely
+                the mechanism D17 designed the cache-tier term for, and D36
+                found never fires on the current suite);
+              - producers with several consumers, so duplication trade-offs are
+                exercised;
+              - NOT dominated by dot/conv/sort.
+            ACTION: the harness takes arbitrary paths --
+                ./pf_bench.py run --tag <name> --set fast --reps 7 ...
+              reads from xla/backends/cpu/benchmarks/hlo/; for HLOs outside the
+              repo, pass them via the binary's --hlo_paths_absolute
+              --hlo_paths=<abs,paths> (pf_bench.py already does this). So a
+              private HLO can be measured WITHOUT being shared or committed.
+              Re-run the P5 comparison (full-off vs full-csp1) and the D47
+              comparison (full-off vs full-off-cap15) on such a set before
+              concluding anything about priority fusion's value in general.
+              *** UNTIL THAT IS DONE, EVERY CONCLUSION IN THIS FILE ABOUT
+              PRIORITY FUSION'S VALUE IS SCOPED TO THIS 34-BENCHMARK SUITE ON
+              THIS 224-CORE MACHINE. ***
 2026-08-17  D47: *** THE cap1/cap15 RESULTS. BOTH PREDICTIONS CONFIRMED, AND
             THE SECOND ONE REFRAMES THE PROJECT. *** Full suite, 3 reps, OLD
             fusion pass on both sides, p99 threshold 3.1%.
@@ -1846,6 +1900,17 @@ R-6  code_size_penalty_ns=10.  REJECTED. exec 1.007x, one benchmark at 0.135x.
      Same cliff as R-5. The useful setting is 1. D33.
      GENERAL LESSON: every duplication limit tried has a cliff just above the
      useful value. Prefer the gentlest setting that works.
+
+--- SCOPE LIMITS ON EVERYTHING ABOVE (read before quoting any number) ---
+R-18 Every measurement in this file has fusion ON BOTH SIDES -- the baseline
+     runs CpuInstructionFusion, not an unfused build. The numbers are a delta
+     between two fusion STRATEGIES. Do not quote them as the value of fusion.
+     D48.
+R-19 The 34-benchmark suite may not be fusion-sensitive: it is dominated by
+     library dots/convs, sorts, and sub-millisecond toys. A sample that cannot
+     see an effect reports no effect -- which already happened once here
+     (R-11). Validate on genuinely elementwise-chain-heavy HLOs with
+     large intermediates before generalising. D49.
 
 --- HYPOTHESES THAT DIED ON CONTACT WITH MEASUREMENT ---
 R-7  "The compile-time regression is the D23 FusionNodeIndexingEvaluation
