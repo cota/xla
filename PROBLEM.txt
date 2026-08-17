@@ -8,6 +8,10 @@ STATUS:    P1-P5 COMPLETE (see the progress log). Default remains OFF.
            orthogonal to fusion and benefits every XLA:CPU program.
            P7 = return to the fusion cost model, which can then PREDICT the
            partition count a candidate fusion would get (D39a, D44, D45).
+           P8 (bounded lookahead in the shared base, benefiting CPU AND GPU)
+           is queued behind BOTH: an OSS GPU benchmark set, and evidence that
+           the cost-model objective tracks measured time -- which on CPU is
+           currently FALSE (D47), and is what P6/P7 exist to fix.
            NEXT ACTION: P6-a. Measure the real speedup curves with the new
            xla_cpu_max_parallel_tasks knob BEFORE touching any model (D42).
            Read D41 (five defects), D43 (prediction on record) and D46 (the
@@ -507,6 +511,59 @@ P7-c. Re-measure the full suite. EXPECT THE FUSION WIN TO SHRINK (D46).
 GATE: fusion decisions are made with the real predicted thread count; full
       suite re-measured and the new, smaller, honest number recorded.
 
+--------------------------------------------------------------------------------
+P8. BOUNDED LOOKAHEAD IN PriorityFusionBase  (shared CPU + GPU)
+--------------------------------------------------------------------------------
+The mechanism is now shared (P1/P2), so an improvement to the SEARCH benefits
+both backends without touching either cost model. Priority fusion is eager and
+never backtracks: committing to one fusion can preclude a better one later.
+Full analysis of what is and is not feasible: D38.
+
+SCOPE -- bounded lookahead, NOT beam search. D38 rules out literal beam search:
+Fuse() mutates HLO in place, so K beam entries means K clones of the
+computation and of every cache keyed on it (~88k instructions on the worst
+benchmark), the model produces only per-decision deltas where ranking states
+needs a consistent total, and the branching factor is thousands.
+What is feasible without cloning, in order:
+  A. BOUNDED LOOKAHEAD (depth 2-3) on the top-N queue entries, using
+     HloFusionAdaptor::ForProducerConsumer -- which already costs a
+     HYPOTHETICAL fusion without materialising it. "If I take this candidate,
+     what happens to its neighbours' priorities?" Cost: O(N * degree) extra
+     model calls, no cloning. This targets the stated failure mode directly.
+  B. POST-PASS LOCAL RE-OPTIMISATION: try splitting each produced fusion,
+     re-cost, keep the split if the total improves.
+  C. NEIGHBOURHOOD BEAM SEARCH restricted to connected subgraphs small enough
+     that cloning is cheap.
+
+*** TWO HARD PREREQUISITES. DO NOT START P8 WITHOUT BOTH. ***
+  P8-pre-1. AN OSS XLA:GPU BENCHMARK SET (user, 2026-08-16). GPU is the better
+     proving ground -- more mature cost model, and a runtime far more
+     predictable than an OS-scheduled CPU thread pool -- but there is currently
+     no agreed OSS GPU benchmark suite to measure against. Define one first.
+     Note this box has no GPU, so P8 on GPU cannot be measured here at all.
+  P8-pre-2. THE OBJECTIVE MUST BE SHOWN TO TRACK REALITY FIRST. Better search
+     optimises the cost model's objective HARDER. If the objective does not
+     correlate with measured time, better search finds better answers to the
+     wrong question and can make end-to-end results WORSE while reporting
+     improved modelled cost.
+     ON CPU THIS PREREQUISITE IS CURRENTLY FAILED, and the evidence got
+     stronger not weaker: D31/D47 show ~80% of the measured fusion win is
+     ParallelTaskAssigner partitioning rather than cost-model reasoning, and
+     D36 shows the memory-traffic term is inert. P6 and P7 exist to fix exactly
+     this. So on CPU: P8 comes AFTER P7, not before.
+     THE EXPERIMENT THAT DISCHARGES IT (cheap, run it on whichever backend):
+     take the greedy result, perturb it (randomly accept/reject the k-th
+     decision), and measure whether modelled total cost predicts measured
+     runtime across the perturbations. Weak rank correlation => fix the
+     objective, not the search. This is far cheaper than implementing lookahead
+     and it decides whether lookahead can pay at all.
+
+GATE: P8-pre-1 and P8-pre-2 both discharged and recorded; lookahead is behind a
+      flag defaulting OFF with the depth as a tunable constant (D4); measured
+      on both backends' suites; compile-time delta reported, since lookahead
+      multiplies cost-model calls and compile time is already this project's
+      weak axis.
+
 ================================================================================
 6. DESIGN NOTES
 ================================================================================
@@ -729,6 +786,39 @@ explained before it is accepted.
             the P2 gate, when the GPU subclass is real and the count is known
             to be final rather than predicted. If P2 needs even one hook that
             mutates queue state, fall back to D8 option (a).
+2026-08-17  D47: *** THE cap1/cap15 RESULTS. BOTH PREDICTIONS CONFIRMED, AND
+            THE SECOND ONE REFRAMES THE PROJECT. *** Full suite, 3 reps, OLD
+            fusion pass on both sides, p99 threshold 3.1%.
+              D43 CONFIRMED -- removing ParallelTaskAssigner is catastrophic:
+                  cap=1  exec geomean 0.915x, WORST 0.181x
+                The worst case is gemma3_1b_flax_sample_loop at 5.5x SLOWER --
+                the narrow decode loop named in D43 as the predicted failure,
+                because it has no graph width for inter-thunk parallelism to
+                exploit. gemma3_1b_flax_call is 5x slower. THE PASS STAYS.
+              D31 CONFIRMED, MORE STRONGLY THAN EXPECTED:
+                  cap=15 exec geomean 1.043x, with NO fusion changes at all
+                versus priority fusion's 1.054x on the identical protocol.
+                A ONE-LINE PARTITION CAP REPRODUCES 80% OF THE ENTIRE FUSION
+                PROJECT'S EXECUTION WIN (log ratio).
+              Per benchmark, fusion vs cap15 alone:
+                  argsort_axis            1.680x  vs  1.693x   (identical)
+                  jax.b380427514.regular  1.126x  vs  1.258x   (cap is BETTER)
+                  jax.b380427514.dynamic  1.200x  vs  1.245x   (cap is BETTER)
+                  sort_full               1.029x  vs  1.134x   (cap is BETTER)
+                  gemma3_1b_flax_call     1.215x  vs  1.116x   (fusion better)
+                On argsort -- the biggest and least noisy win, the one D31 was
+                diagnosed from -- the cap alone gives the IDENTICAL speedup. On
+                three others the cap alone BEATS everything P1-P5 built.
+            CONCLUSION: D31 was not a caveat on the result, it was most of the
+            result. This is the strongest possible justification for the P6
+            ordering, and it means P8-pre-2 (does the objective track reality?)
+            is currently FAILED on CPU.
+            STILL OPEN when this was written: full-pf-cap15, priority fusion
+            AND cap=15 together. That number decides whether the two wins are
+            additive (~1.10x => fusion has independent value) or the same win
+            (~1.05x => fusion's independent contribution is near zero). It is
+            the number P6/P7 should be planned around, and it is what D46
+            predicted would shrink.
 2026-08-16  D43 (prediction, on record before the data lands): capping
             ParallelTaskAssigner at 1 -- i.e. removing it -- will be badly
             worse, not neutral. Reasoning, so it can be judged against the
