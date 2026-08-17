@@ -1,23 +1,23 @@
 ================================================================================
 PROBLEM.txt — Adopt XLA:GPU's PriorityFusion mechanism for XLA:CPU
 ================================================================================
-STATUS:    P1-P5 COMPLETE (see the progress log). Default remains OFF.
-           NEW WORK QUEUED, user-directed 2026-08-16: P6 then P7.
-           P6 = fix ParallelTaskAssigner's cost model, because D31 showed that
-           is where the measured speedup actually comes from, and it is
-           orthogonal to fusion and benefits every XLA:CPU program.
-           P7 = return to the fusion cost model, which can then PREDICT the
-           partition count a candidate fusion would get (D39a, D44, D45).
-           P8 (bounded lookahead in the shared base, benefiting CPU AND GPU)
-           is queued behind BOTH: an OSS GPU benchmark set, and evidence that
-           the cost-model objective tracks measured time -- which on CPU is
-           currently FALSE (D47), and is what P6/P7 exist to fix.
-           NEXT ACTION: P6-a. Measure the real speedup curves with the new
-           xla_cpu_max_parallel_tasks knob BEFORE touching any model (D42).
-           Read D41 (five defects), D43 (prediction on record) and D46 (the
-           fusion win is expected to SHRINK after P6) first.
-           In flight when this was written: full-off-cap1 / full-off-cap15,
-           the cap=1 and cap=15 full-suite runs.
+STATUS:    P1-P5 COMPLETE. Default OFF. P6/P7/P8 queued (section 5).
+           *** READ D50 AND D51 FIRST. THEY REFRAME EVERYTHING. ***
+           On this 34-benchmark suite, on this 224-core box:
+             - fusion itself is worth ~1.5x (up to 5.3x)  [D51]
+             - the existing rule-based pass already captures ~all of it
+             - priority fusion vs rule-based is worth 1.054x       [D24/D26]
+             - a one-line partition cap alone is worth 1.043x      [D47]
+             - BOTH TOGETHER: 1.040x -- NOT ADDITIVE, SAME WIN     [D50]
+           => priority fusion's independent contribution here is ZERO, and the
+              real speedup lives in ParallelTaskAssigner. Hence P6 before P7.
+           SCOPE: D49. This suite is dominated by library dots, sorts and
+           sub-millisecond toys, so it may simply not be fusion-sensitive.
+           Every conclusion above is scoped to it until the private-HLO
+           evaluation runs (commands in D49; pf_bench.py --hlo / --hlo-list).
+           NEXT ACTION: P6-a, measure the real speedup curves (D42), OR the
+           private-HLO evaluation if those HLOs are available first -- that one
+           can invert D50 and is therefore higher value.
 UPDATED:   2026-08-16
 BRANCH:    pf-cpu
 BASE SHA:  75216e7027
@@ -786,6 +786,51 @@ explained before it is accepted.
             the P2 gate, when the GPU subclass is real and the count is known
             to be final rather than predicted. If P2 needs even one hook that
             mutates queue state, fall back to D8 option (a).
+2026-08-17  D50: *** THE TWO WINS ARE NOT ADDITIVE. THEY ARE THE SAME WIN. ***
+            Full suite, 3 reps, same baseline, p99 threshold 3.1%:
+                priority fusion alone      1.054x
+                cap=15 alone (OLD pass)    1.043x
+                BOTH TOGETHER              1.040x
+            Combining them is no better than either alone -- if anything
+            marginally worse, though 1.054 vs 1.040 is 1.3% and inside the
+            threshold. So once partitioning is capped, priority fusion's
+            INDEPENDENT contribution on this suite is zero.
+            This confirms D46's prediction exactly, and it settles the framing
+            question: the fusion strategy delta and the partitioning delta are
+            the same underlying effect, reached two different ways. It is the
+            strongest possible argument for the P6-before-P7 ordering.
+2026-08-17  D51: SIZE OF THE PIE -- FUSION ITSELF IS CLEARLY VALUABLE, which is
+            the context every other number in this file was missing (D48).
+            Ran with --xla_disable_hlo_passes=fusion. NOTE: 1 rep, 8
+            benchmarks, chosen as the ones fusion can actually act on. This is
+            a SCALE estimate, not a precise geomean; a full-suite 3-rep version
+            was started and abandoned because unfused is >5x slower and it
+            would have run for hours.
+                benchmark                              fusion is worth
+                in_place_dynamic_update_slice_fusion       5.32x
+                mha_block_1x12x128x64_bf16                 1.86x
+                layer_norm_1x4096x768_bf16                 1.82x
+                jax.b380442861                             1.37x
+                resnet50_keras_jax_f32                     1.27x
+                mean_axis_1x4096x1024_bf16                 1.03x
+                sum_axis_1x4096x1024_bf16                  0.92x  <- fusion HURTS
+                dynamic_slice_loop_1x2048x768_bf16         0.85x  <- fusion HURTS
+                GEOMEAN                                    1.50x
+            SO THE HONEST SUMMARY OF THIS WHOLE PROJECT, ON THIS SUITE:
+              - Fusion is worth ~1.5x geomean, up to 5.3x. It matters a lot.
+              - CpuInstructionFusion, the existing rule-based pass, already
+                captures essentially ALL of that.
+              - Changing the fusion STRATEGY (rule-based -> cost-model-driven)
+                is worth ~0-5%, and D50 shows that 5% is partitioning, not
+                fusion quality.
+              - Two benchmarks are FASTER with no fusion at all, so the
+                existing pass is not uniformly right either -- there is real
+                headroom, just not where priority fusion found it.
+            THIS DOES NOT GENERALISE (D49). It says the old pass is good enough
+            on THESE workloads. Workloads with long elementwise chains over
+            large intermediates -- which this suite barely contains -- are
+            exactly where a cost model should beat hand-written rules, and are
+            what the private-HLO evaluation is for.
 2026-08-17  D48: *** A CLARIFICATION I SHOULD HAVE MADE EARLIER, AND A REAL
             LIMITATION OF THE WHOLE MEASUREMENT PROGRAMME. ***
             EVERY comparison in this file has fusion ON BOTH SIDES. The

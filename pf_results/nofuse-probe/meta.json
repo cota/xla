@@ -1,0 +1,28 @@
+{
+  "tag": "nofuse-probe",
+  "set": "fast",
+  "xla_flags": "--xla_disable_hlo_passes=fusion",
+  "reps": 1,
+  "pin": null,
+  "git_sha": "2b1b2aedc522abc25ae8eda96b069eaad48db3b1",
+  "benchmarks": [
+    "sum_axis_1x4096x1024_bf16",
+    "mean_axis_1x4096x1024_bf16",
+    "layer_norm_1x4096x768_bf16",
+    "dynamic_slice_loop_1x2048x768_bf16",
+    "in_place_dynamic_update_slice_fusion",
+    "jax.b380442861",
+    "mha_block_1x12x128x64_bf16",
+    "resnet50_keras_jax_f32"
+  ],
+  "hlo_paths": [
+    "/mnt/disks/workspace/src/.slopmux/checkouts/xla/pf-cpu/xla/backends/cpu/benchmarks/hlo/sum_axis_1x4096x1024_bf16.hlo",
+    "/mnt/disks/workspace/src/.slopmux/checkouts/xla/pf-cpu/xla/backends/cpu/benchmarks/hlo/mean_axis_1x4096x1024_bf16.hlo",
+    "/mnt/disks/workspace/src/.slopmux/checkouts/xla/pf-cpu/xla/backends/cpu/benchmarks/hlo/layer_norm_1x4096x768_bf16.hlo",
+    "/mnt/disks/workspace/src/.slopmux/checkouts/xla/pf-cpu/xla/backends/cpu/benchmarks/hlo/dynamic_slice_loop_1x2048x768_bf16.hlo",
+    "/mnt/disks/workspace/src/.slopmux/checkouts/xla/pf-cpu/xla/backends/cpu/benchmarks/hlo/in_place_dynamic_update_slice_fusion.hlo",
+    "/mnt/disks/workspace/src/.slopmux/checkouts/xla/pf-cpu/xla/backends/cpu/benchmarks/hlo/jax.b380442861.hlo",
+    "/mnt/disks/workspace/src/.slopmux/checkouts/xla/pf-cpu/xla/backends/cpu/benchmarks/hlo/mha_block_1x12x128x64_bf16.hlo",
+    "/mnt/disks/workspace/src/.slopmux/checkouts/xla/pf-cpu/xla/backends/cpu/benchmarks/hlo/resnet50_keras_jax_f32.hlo"
+  ]
+}
