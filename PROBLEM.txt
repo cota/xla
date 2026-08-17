@@ -709,6 +709,72 @@ that wins on geomean but badly regresses a single benchmark needs the regression
 explained before it is accepted.
 
 ================================================================================
+7b. MEASUREMENT DATA INDEX  (pf_results/, all committed to git)
+================================================================================
+Every tag below is COMMITTED, so this data survives a fresh session and nothing
+here needs re-measuring. Compare any two with:
+    ./pf_bench.py compare --base <tag> --cand <tag>
+and get a threshold for the set they were measured on with:
+    ./pf_noise.py <same-config-tag-a> <same-config-tag-b>
+
+*** THE git sha COLUMN MATTERS. *** Several tags share an identical flag string
+but were measured on DIFFERENT CODE -- full-csp1 (db5cd793e) vs full-tierfix
+(d1235474df) differ by the cache-tier fix, not by any flag. Comparing tags from
+different SHAs measures the code change; comparing tags from the same SHA
+measures the flag change. Do not mix them up.
+
+  tag                  set      reps  git sha    flags
+  ----------------------------------------------------------------------------------------------
+  baseline-a           fast        7  75216e702  (defaults)
+  baseline-b           fast        7  75216e702  (defaults)
+  full-csp1            full        3  db5cd793e  PF,thunk_overhead_ns=30,code_size_penalty_ns=1
+  full-csp10           full        3  db5cd793e  PF,thunk_overhead_ns=30,code_size_penalty_ns=10
+  full-csp1b           full        3  60a611931  PF,thunk_overhead_ns=30,code_size_penalty_ns=1
+  full-csp3            full        3  60a611931  PF,thunk_overhead_ns=30,code_size_penalty_ns=3
+  full-dup1            full        3  453724ea9  PF,thunk_overhead_ns=30,max_code_duplication=1
+  full-off-b           full        3  453724ea9  (defaults)
+  full-off-cap1        full        3  6b9ed71a0  max_parallel_tasks=1
+  full-off-cap15       full        3  eb01d291b  max_parallel_tasks=15
+  full-off             full        3  4ba835b88  (defaults)
+  full-on              full        3  4ba835b88  PF,thunk_overhead_ns=30
+  full-pf-cap15        full        3  eb01d291b  PF,code_size_penalty_ns=1,max_parallel_tasks=15
+  full-tierfix-dram80  full        3  d1235474d  PF,thunk_overhead_ns=30,code_size_penalty_ns=1,dram_bw=80
+  full-tierfix         full        3  d1235474d  PF,thunk_overhead_ns=30,code_size_penalty_ns=1
+  nofuse-probe         explicit    1  2b1b2aedc  --xla_disable_hlo_passes=fusion
+  pf-dram5             fast        3  6516e0709  PF,thunk_overhead_ns=30,dram_bw=5
+  pf-dram80            fast        3  6516e0709  PF,thunk_overhead_ns=30,dram_bw=80
+  pf-off-1             fast        7  6516e0709  (defaults)
+  pf-on-1              fast        7  6516e0709  PF
+  pf-ovh0              fast        3  6516e0709  PF,thunk_overhead_ns=0
+  pf-ovh100            fast        3  6516e0709  PF,thunk_overhead_ns=100
+  pf-ovh3              fast        3  6516e0709  PF,thunk_overhead_ns=3
+  pf-ovh30-c7          fast        7  6516e0709  PF,thunk_overhead_ns=30
+  pf-ovh30             fast        3  6516e0709  PF,thunk_overhead_ns=30
+  pf-ovh3k             fast        3  6516e0709  PF,thunk_overhead_ns=3000
+  pf-thr15             fast        3  6516e0709  PF,threads=15
+  pf-thr224            fast        3  6516e0709  PF,threads=224
+  pf-vp1               fast        3  6516e0709  PF,thunk_overhead_ns=30,vector_penalty=1
+  pf-vp8               fast        3  6516e0709  PF,thunk_overhead_ns=30,vector_penalty=8
+  pinned-a             fast        7  75216e702  (defaults)
+  pinned-b             fast        7  75216e702  (defaults)
+
+  KEY PAIRS:
+    full-off / full-off-b         same-config baseline pair -> the full-set
+                                  noise floor (section 7, p99 3.1% at 3 reps)
+    full-off / full-on            P5-b headline: priority fusion, 1.054x
+    full-off / full-off-cap15     D47: partition cap ALONE, 1.043x
+    full-off / full-pf-cap15      D50: both together, 1.040x -> NOT additive
+    full-off / full-off-cap1      D47: ParallelTaskAssigner removed, 0.915x
+    full-off / nofuse-probe       D51: fusion disabled, fusion is worth 1.50x
+    full-csp1 / full-csp1b        same-config pair -> compile noise is ~4%
+    baseline-a / baseline-b       P0-c fast-set noise floor
+    pinned-a / pinned-b           the REJECTED NUMA pinning experiment (R-13)
+
+  NOT PRESENT, and named only as a proposed convention for future runs on
+  private HLOs (D49): mine-base, mine-base-b, mine-pf, mine-cap15,
+  mine-nofuse. These do not exist yet.
+
+================================================================================
 8. DECISION LOG   (append; never rewrite history here)
 ================================================================================
 2026-08-15  Plan drafted. Ordering P1->P2->P3->P4->P5 is CONDITIONAL on P0-b

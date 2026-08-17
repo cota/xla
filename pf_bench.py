@@ -139,7 +139,9 @@ def run(args):
 
     meta = {
         "tag": args.tag,
-        "set": args.set,
+        # "explicit" when paths were given directly, because args.set still
+        # holds its default in that case and would misdescribe the run.
+        "set": "explicit" if (args.hlo or args.hlo_list) else args.set,
         "xla_flags": args.xla_flags,
         "reps": args.reps,
         "pin": args.pin,
