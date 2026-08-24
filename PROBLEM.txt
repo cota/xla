@@ -22,10 +22,16 @@ STATUS:    P1-P5 COMPLETE. Default OFF, AND NOW STAYING OFF (D52). P6/P7/P8
            sub-millisecond toys, so it may simply not be fusion-sensitive.
            That evaluation has now RUN and did not confirm the hoped-for
            result -- see D52.
+           D53 (2026-08-24): the user's box is a 24-thread AVX2 EPYC VM, not
+           a smaller 224-thread AVX-512 Xeon. Only `threads` follows the
+           machine; the cache and bandwidth constants do not, and the tier
+           LAYOUT itself changes with thread count -- the model that ran there
+           is structurally not the model tuned here. Predictions on record.
            NEXT ACTION: (1) triage the D52 crash; (2) split the D52 data
            with --only public / --only private to find out whether the machine
-           or the HLO set caused the inversion; (3) then P6-a (D42), whose
-           target is now explicitly a fitted p*, never a constant cap.
+           or the HLO set caused the inversion, judging it against D53's
+           predictions; (3) the mine-pf-calib arm (D53); (4) then P6-a (D42),
+           whose target is now explicitly a fitted p*, never a constant cap.
 UPDATED:   2026-08-24
 BRANCH:    pf-cpu
 BASE SHA:  75216e7027
@@ -864,6 +870,96 @@ measures the flag change. Do not mix them up.
             the P2 gate, when the GPU subclass is real and the count is known
             to be final rather than predicted. If P2 needs even one hook that
             mutates queue state, fall back to D8 option (a).
+2026-08-24  D53: *** THE OTHER MACHINE IS NOT A SMALLER VERSION OF THIS ONE, AND
+            THE MODEL THAT RAN THERE IS STRUCTURALLY NOT THE MODEL THAT WAS
+            TUNED HERE. *** User's box, from /proc/cpuinfo:
+                                  tuned here            user's box
+              CPU        Xeon Platinum 8581C      EPYC 7B12 (Rome, VM)
+              threads    224 (2x56x2, 2 NUMA)     24 (1x12x2, 1 NUMA)
+              ISA        AVX-512 (f/bw/dq/vl)     AVX2 only
+              L2         2 MiB/core, 224 MiB      512 KiB/core, 6 MiB
+              L3         520 MiB (260/socket)     16 MiB/CCX, ~48 MiB
+              clock      ~2.3 GHz + turbo         2.25 GHz fixed
+            Of every constant in CpuCostModelOptions, ONLY `threads` follows the
+            machine (FromModuleConfig, cpu_performance_model.cc:156). The cache
+            capacities, the three bandwidths and flops_per_ns_per_thread are
+            compile-time defaults, chosen against this Xeon. P3 wired
+            TargetMachineFeatures for VECTOR WIDTH and cpu_features for ISA, and
+            never wired cache geometry at all.
+            THE STRUCTURAL PART, which is worse than the numbers being off.
+            EffectiveBandwidth caps the L2 tier at llc_bytes, so the tier
+            LAYOUT is a function of thread count:
+                            L2 tier          LLC tier        DRAM   cliff
+              224 threads   <=32 MiB @14336  <=32 MiB @200   @20    717x
+               24 threads   <=24 MiB @ 1536  <=32 MiB @200   @20     77x
+            On 224 threads the LLC band is ZERO WIDTH -- the model steps
+            straight from 14 TB/s to 20 GB/s at 32 MiB and the llc_bw term is
+            unreachable. That is exactly what D35 found ("the cache-tier model
+            was dead code") and why D36 measured dram_bw as inert. On 24
+            threads the band is LIVE, 24-32 MiB wide. So every constant tuned in
+            P5-c was tuned against a two-tier step function, and what ran on the
+            user's box was a three-tier one. Not a recalibration: a different
+            model.
+            MACHINE BALANCE moves with it. Compute-bound requires
+            flops/byte > threads * flops_per_ns_per_thread / bw; on the DRAM
+            tier that is 179 flops/byte here and 19.2 there, a 9.3x shift in
+            which side of the roofline any given fusion lands on. Duplicated
+            compute is hidden by max() when memory-bound and charged in full
+            when compute-bound, so the duplication policy silently changes
+            character between the two boxes.
+            AND THE cap=15 ARM IS NOW EXPLAINED WITHOUT REFERENCE TO THE HLOs.
+            ParallelTaskAssigner's ceiling is the intra-op thread count. Capping
+            at 15 removes 93% of the partitions on a 224-thread box, where the
+            complaint was gross over-partitioning of small kernels (D31/D47),
+            and 37% of them on a 24-thread box, where 24-way is not excessive
+            and the cap just deletes useful parallelism. A GLOBAL CONSTANT whose
+            right value scales with core count is not a result about the pass;
+            it is a result about the box it was measured on.
+            PREDICTIONS, ON RECORD BEFORE THE --only public SPLIT (D43 rules):
+              P1 (high confidence, ~85%): cap15 restricted to the public 34 on
+                 the user's box will ALSO be ~0.85x, not 1.043x. If so the
+                 cap15 inversion is 100% machine and 0% HLO set.
+              P2 (moderate, ~65%): priority fusion restricted to the public 34
+                 there will land in 0.90-1.00x, i.e. most of the PF inversion is
+                 also the machine.
+              P3: if P2 is WRONG and the public 34 still measure ~1.05x there,
+                 then the 36 private modules carry the entire 0.914x on their
+                 own, and the D49 hypothesis is answered hard in the negative:
+                 on genuinely fusion-sensitive workloads this cost model is
+                 much worse than the rule-based pass. That is the more
+                 interesting outcome and the one that would redirect P7.
+            NEW ARM, cheap and decisive either way -- mine-pf-calib, the same
+            PF config with the constants pointed at the real machine:
+              xla_cpu_pf_l2_bytes=262144   (-> l2_bytes_per_thread; 512 KiB
+                                            per core / 2 SMT siblings)
+              xla_cpu_pf_llc_bytes=50331648 (3 CCX x 16 MiB)
+              xla_cpu_pf_l2_bw=36           (-> l2_bw_per_thread; Zen2 32 B/cy
+                                            @ 2.25 GHz, halved for SMT)
+              xla_cpu_pf_llc_bw=240
+              xla_cpu_pf_dram_bw=50
+            (NB the two per-thread fields are spelled without "_per_thread" in
+            their flag keys -- kL2BytesKey / kL2BwKey, cpu_performance_model.h
+            :48-52. Getting that wrong means the override is silently ignored
+            and the arm measures nothing. Verify before trusting a calibrated
+            run: cpu_priority_fusion.cc:541 VLOGs the whole options struct at
+            v=1, so --xla_flags=--v=1 on one module shows what actually took
+            effect.)
+            (flops_per_ns_per_thread stays 16: the default was already sized as
+            a fraction of an AVX2 core, so it is the one constant that is LESS
+            wrong on the user's box than here.) Those tiers come out
+            <=6 MiB @864, <=48 MiB @240, then 50 -- a 17x total range instead of
+            a 717x cliff. If 0.914x recovers toward 1.0 the finding is "the
+            model is not machine-portable", which is a concrete and fixable
+            defect. If it does not recover, the model is wrong in a way that
+            calibration cannot reach, and P7 should be planned around that.
+            THE DEEPER PREMISE TO REVISIT EITHER WAY: the L2 tier prices a
+            working set at l2_bw_per_thread * threads, i.e. it assumes one
+            buffer can be resident in the AGGREGATE L2 of the whole pool. That
+            is only true when the buffer is partitioned across threads with
+            perfect locality, which is precisely what ParallelTaskAssigner
+            decides -- after fusion. Even fully calibrated, on this Xeon it
+            still claims 224 MiB of L2 residency at 14 TB/s. That assumption,
+            not the constants, is the most likely thing that is actually wrong.
 2026-08-24  D52: *** THE PRIVATE-HLO RUN INVERTS BOTH RESULTS, AND THE CONTROL
             ARM INVERTED TOO. *** User ran the D49 protocol on a private
             70-benchmark set that is a SUPERSET of the committed 34, on the
