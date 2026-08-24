@@ -22,17 +22,24 @@ STATUS:    P1-P5 COMPLETE. Default OFF, AND NOW STAYING OFF (D52). P6/P7/P8
            sub-millisecond toys, so it may simply not be fusion-sensitive.
            That evaluation has now RUN and did not confirm the hoped-for
            result -- see D52.
-           D53 (2026-08-24): the user's box is a 24-thread AVX2 EPYC VM, not
-           a smaller 224-thread AVX-512 Xeon. Only `threads` follows the
-           machine; the cache and bandwidth constants do not, and the tier
-           LAYOUT itself changes with thread count -- the model that ran there
-           is structurally not the model tuned here. Predictions on record.
-           NEXT ACTION: (1) triage the D52 crash -- D54 narrows it to a
-           PF-shapes x capped-partition-count interaction and rules out OOM; (2) split the D52 data
-           with --only public / --only private to find out whether the machine
-           or the HLO set caused the inversion, judging it against D53's
-           predictions; (3) the mine-pf-calib arm (D53); (4) then P6-a (D42),
-           whose target is now explicitly a fitted p*, never a constant cap.
+           D55 (2026-08-24): the split landed and BOTH causes are real. The
+           user's box is a 24-thread AVX2 EPYC, and on the IDENTICAL public 34
+           priority fusion scores 0.955x there against 1.054x here while
+           cap15 scores 0.756x against 1.043x. Compile time, which should not
+           move between machines, measures 0.901x/0.902x -- the control that
+           makes the rest trustworthy. On the private, deliberately
+           fusion-sensitive modules PF is worse again, 0.876x exec and 0.712x
+           compile with a 19x compile tail. Per-benchmark speedups correlate
+           at r = -0.538 between the two machines: the D31 partitioning
+           mechanism, with its sign set by core count. D53 has the machine
+           analysis; D54 the crash.
+           NEXT ACTION: (1) h50ef4f5c, the 7.06x execution regression -- dump
+           base vs PF optimized HLO and name the decision; (2) the two compile
+           blowups (0.052x, 0.139x); (3) triage the D52 crash -- D54 narrows it
+           to a PF-shapes x capped-partition-count interaction and rules out
+           OOM; (4) the mine-pf-calib arm (D53), now well motivated since the
+           machine component is isolated at -0.0986 log; (5) P6-a (D42), whose
+           target is a fitted p* taking MACHINE parameters, never a constant.
 UPDATED:   2026-08-24
 BRANCH:    pf-cpu
 BASE SHA:  75216e7027
@@ -871,6 +878,90 @@ measures the flag change. Do not mix them up.
             the P2 gate, when the GPU subclass is real and the count is known
             to be final rather than predicted. If P2 needs even one hook that
             mutates queue state, fall back to D8 option (a).
+2026-08-24  D55: *** THE SPLIT LANDS. D53's P1 AND P2 BOTH CONFIRMED, AND THE
+            ANSWER IS "BOTH CAUSES", WITH THE PRIVATE HLOs THE BIGGER HALF. ***
+            All four numbers below are the SAME CODE; the first column is this
+            Xeon, the second the user's 24-thread EPYC.
+                                          Xeon      EPYC
+              PF, public 34    exec      1.054x    0.955x
+              PF, public 34    compile   0.901x    0.902x   <-- see below
+              cap15, public 34 exec      1.043x    0.756x
+              PF, private 36   exec        --      0.876x
+              PF, private 36   compile     --      0.712x
+            THE CONTROL THAT MAKES THE REST BELIEVABLE: compile time on the
+            public 34 measures 0.901x here and 0.902x there. Compile time is
+            LLVM work over emitted code, the fusion decisions are identical on
+            both machines, so this quantity SHOULD NOT move -- and it does not,
+            to one part in a thousand, across different vendors, ISAs, core
+            counts and result directories. The protocol therefore transfers,
+            and the execution swings next to it are physics, not drift.
+            D53-P1 CONFIRMED, HARDER THAN PREDICTED (I said ~0.85x, actual
+            0.756x). Identical HLOs, identical code, opposite sign, a 38%
+            swing. D47's "a one-line partition cap reproduces 80% of the
+            fusion win" is now known to be 100% an artifact of having 224
+            threads. The cleanest single demonstration is the six
+            jax.issue.33666.linx.frag_* micro-modules (3-7 us): under cap15
+            they score 0.512, 0.548, 0.541, 0.554, 0.557, 0.542 -- runtime
+            scaling almost exactly with partition count, i.e. on 24 threads
+            these kernels sit BELOW the knee, where on 224 they were far above
+            it. Same kernels, same code, opposite conclusion.
+            D53-P2 CONFIRMED (predicted 0.90-1.00x, actual 0.955x).
+            D53-P3 IS ALSO PARTLY TRUE, so the answer is not "machine" OR "HLO
+            set" but both, in these proportions (log scale, exec):
+                Xeon public-34 PF win               +0.0526
+                machine effect, IDENTICAL HLOs      -0.0986   1.054 -> 0.955
+                extra loss on the private modules   -0.0860   0.955 -> 0.876
+            The machine half is a controlled comparison (same 34 modules, same
+            binary); the private half is inferred by subtraction across
+            different modules, so it is the softer of the two. Even so, THE
+            HLOs SELECTED FOR FUSION-SENSITIVITY ARE WHERE PF DOES WORSE, NOT
+            BETTER. D49 asked whether a suite of library dots and toys was
+            hiding priority fusion's value. It was not. Answered, negatively.
+            THE MECHANISM IS D31/D47's, WITH ITS SIGN SET BY CORE COUNT.
+            Pearson r on log speedups, Xeon vs EPYC, over the same 34
+            benchmarks: -0.538. Every one of the seven biggest Xeon wins is an
+            EPYC loss:
+                slow_0428.module_0003   1.926x -> 0.837x
+                argsort_axis            1.718x -> 0.987x
+                dynamic_slice_loop      1.554x -> 0.873x
+                b380427514.dynamic      1.419x -> 0.961x
+                gemma3_sample_loop      1.328x -> 0.824x
+                gemma3_call             1.294x -> 0.888x
+                b380427514.regular      1.251x -> 0.815x
+            D31 said the win was fusion accidentally flipping
+            ParallelTaskAssigner out of its 224-way regime. On 24 threads there
+            is no 224-way regime to escape, so the same mechanism can only
+            cost. A NEGATIVE correlation is what "one mechanism whose sign is
+            set by core count" predicts; it is not what "a cost model with
+            genuine but machine-varying merit" predicts.
+            THE REGRESSION IS BROAD, NOT A TAIL. On the private set 11/36
+            modules lose more than 10% and only 5 gain more than 3%. The 7.06x
+            outlier (h50ef4f5c, 871ms -> 6144ms, spreads 19%/6.6%, so real)
+            accounts for less than half of it: excluding it the geomean is
+            0.923x rather than 0.876x.
+            COMPILE IS THE HARD BLOCKER AND IT TRANSFERS. Being
+            machine-independent, the private set's 0.712x would be just as bad
+            here. Five of 36 modules more than double, and the absolute
+            wall-clock numbers are the point: 3.3s -> 62.5s (0.052x), 13.0s ->
+            93.7s (0.139x), 60.3s -> 198.9s (0.303x). Nobody accepts a 93
+            second compile for a 40% slower program.
+            CONSEQUENCES FOR THE PLAN:
+              - CpuPriorityFusion as it stands is not viable. On the only
+                machine-plus-workload combination here that resembles a user's,
+                it costs 12% execution and 29% compile with a 7x and a 19x
+                tail. P5-d stays dead; this is now overdetermined.
+              - P1/P2 (the shared PriorityFusionBase) are unaffected and remain
+                independently upstreamable. What failed is the CPU cost model
+                and its tuning, not the mechanism refactor.
+              - P6 is the only direction the evidence supports, and its target
+                is now proven rather than argued: the knee is machine
+                dependent, so p* must take machine parameters. cap15 changing
+                sign between two boxes IS the proof.
+              - P7 (D45) matters more than it did. threads is 224 here and 24
+                there, a 9.3x move in the roofline, and the model still has no
+                idea what partition count any given fusion will actually get.
+              - P8 stays shut. P8-pre-2 asked whether the objective tracks
+                reality; r = -0.538 across machines is a harder no than before.
 2026-08-24  D54: THE CRASH IS AN INTERACTION, AND IT IS NOT OOM. The user's box
             has 94 GB for 24 threads. Two arguments retire the memory theory:
               - ParallelTaskAssigner runs AFTER fusion (D39), and
