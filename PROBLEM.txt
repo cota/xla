@@ -27,7 +27,8 @@ STATUS:    P1-P5 COMPLETE. Default OFF, AND NOW STAYING OFF (D52). P6/P7/P8
            machine; the cache and bandwidth constants do not, and the tier
            LAYOUT itself changes with thread count -- the model that ran there
            is structurally not the model tuned here. Predictions on record.
-           NEXT ACTION: (1) triage the D52 crash; (2) split the D52 data
+           NEXT ACTION: (1) triage the D52 crash -- D54 narrows it to a
+           PF-shapes x capped-partition-count interaction and rules out OOM; (2) split the D52 data
            with --only public / --only private to find out whether the machine
            or the HLO set caused the inversion, judging it against D53's
            predictions; (3) the mine-pf-calib arm (D53); (4) then P6-a (D42),
@@ -870,6 +871,51 @@ measures the flag change. Do not mix them up.
             the P2 gate, when the GPU subclass is real and the count is known
             to be final rather than predicted. If P2 needs even one hook that
             mutates queue state, fall back to D8 option (a).
+2026-08-24  D54: THE CRASH IS AN INTERACTION, AND IT IS NOT OOM. The user's box
+            has 94 GB for 24 threads. Two arguments retire the memory theory:
+              - ParallelTaskAssigner runs AFTER fusion (D39), and
+                xla_cpu_max_parallel_tasks caps only that pass
+                (cpu_compiler.cc:1154). So mine-pf and mine-both COMPILE THE
+                IDENTICAL FUSED HLO. The user's own numbers confirm it: compile
+                geomean 0.799x vs 0.798x. Whatever crashed cannot be a fusion
+                decision or code bloat -- those are byte-identical between the
+                arm that survived 3 reps and the arm that died in rep 2.
+              - the crashing arm allocates LESS. Capping at 15 makes FEWER,
+                larger partitions than the uncapped PF arm that survived, so
+                the direction of the difference is wrong for an allocation
+                failure.
+            The 2x2 is: PF alone OK (3 reps), cap15 alone OK (3 reps), both
+            CRASH. So it needs PF's fusion SHAPES and a capped partition count
+            together, which puts it in the partitioning/emission path.
+            CANDIDATE, NOT CONFIRMED -- xla/shape_partition.cc:163,
+            CHECK_GT(partition[i].second, 0). It fires when the stored
+            outer_dimension_partitions no longer agree with the shape being
+            iterated: count > dim_size makes dim_size/count == 0, the max() at
+            :133 floors the partition size at 1, and the last partition's size
+            comes out <= 0. Note the asymmetry that could produce such a
+            mismatch: parallel_task_assignment.cc:274-285 computes the counts
+            from the FUSION ROOT's indexing shape, taking tuple_shapes(0) when
+            it is a tuple, while emission iterates the shape it is given.
+            RULED OUT while looking: the integer division at :84 cannot divide
+            by zero. A zero-sized dimension keeps outer_dim_size at 0, so
+            target_partition_count clips to 0, the `total < target` guard is
+            false and the top-up loop is never entered; the result is all-zero
+            counts, which parallel_task_assignment.cc:288 then skips via
+            total_partition_count <= 1.
+            WHAT DISCRIMINATES, IN ORDER OF CHEAPNESS:
+              1. The signal. SIGABRT with a CHECK message names :163 outright;
+                 SIGSEGV or SIGFPE means it is none of the above and the
+                 hypothesis is wrong.
+              2. Compile or execute -- i.e. did it die in BM_CompileHloModule
+                 or BM_HloModule.
+              3. cap=16 instead of 15 on the same module. 16 factors cleanly
+                 (pow(16, 1/2) == 4, exactly 4x4) where 15 does not
+                 (pow(15, 1/2) == 3.87 -> 3, total 9 < 15, which is what sends
+                 Run() into the top-up loop at :78-98). If 16 survives where 15
+                 dies, the factorisation path is implicated directly.
+              4. --v=2 VLOGs the assigned partition count per instruction
+                 (parallel_task_assignment.cc:299), so the last line before the
+                 crash names the instruction and its counts.
 2026-08-24  D53: *** THE OTHER MACHINE IS NOT A SMALLER VERSION OF THIS ONE, AND
             THE MODEL THAT RAN THERE IS STRUCTURALLY NOT THE MODEL THAT WAS
             TUNED HERE. *** User's box, from /proc/cpuinfo:
