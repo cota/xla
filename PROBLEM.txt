@@ -33,13 +33,17 @@ STATUS:    P1-P5 COMPLETE. Default OFF, AND NOW STAYING OFF (D52). P6/P7/P8
            at r = -0.538 between the two machines: the D31 partitioning
            mechanism, with its sign set by core count. D53 has the machine
            analysis; D54 the crash.
+           D56 CORRECTS D54: the crash is SIGBUS/BUS_ADRERR under memory
+           pressure in a ballooned VM, driven by PF's code bloat, NOT a
+           partitioning interaction. Compile bloat is therefore a robustness
+           blocker, not only a performance one.
            NEXT ACTION: (1) h50ef4f5c, the 7.06x execution regression -- dump
            base vs PF optimized HLO and name the decision; (2) the two compile
-           blowups (0.052x, 0.139x); (3) triage the D52 crash -- D54 narrows it
-           to a PF-shapes x capped-partition-count interaction and rules out
-           OOM; (4) the mine-pf-calib arm (D53), now well motivated since the
-           machine component is isolated at -0.0986 log; (5) P6-a (D42), whose
-           target is a fitted p* taking MACHINE parameters, never a constant.
+           blowups (0.052x, 0.139x), in BYTES not seconds -- they are now the
+           crash's cause as well as a perf regression; (3) the mine-pf-calib
+           arm (D53), well motivated since the machine component is isolated at
+           -0.0986 log; (4) P6-a (D42), whose target is a fitted p* taking
+           MACHINE parameters, never a constant.
 UPDATED:   2026-08-24
 BRANCH:    pf-cpu
 BASE SHA:  75216e7027
@@ -878,6 +882,75 @@ measures the flag change. Do not mix them up.
             the P2 gate, when the GPU subclass is real and the count is known
             to be final rather than predicted. If P2 needs even one hook that
             mutates queue state, fall back to D8 option (a).
+2026-08-24  D56: *** CORRECTION TO D54. THE CRASH IS MEMORY EXHAUSTION AFTER
+            ALL, AND IT IS PF's CODE BLOAT THAT CAUSES IT. *** The signal is
+            SIGBUS with si_code=2, BUS_ADRERR, "nonexistent physical address",
+            on TID == PID, i.e. the MAIN thread. dmesg carries no OOM kill --
+            but it does carry `virtio_balloon virtio2: Out of puff! Can't get 1
+            pages`, twice. That line is the balloon driver being told by the
+            host to inflate and finding no free guest pages: direct evidence of
+            memory pressure, in a VM whose nominal 94 GB is not the same thing
+            as 94 GB of host-backed memory.
+            BOTH OF D54's ARGUMENTS FAIL:
+              - "94 GB is plenty" assumed the guest's nominal size is what it
+                can actually fault in. Under a balloon it is not.
+              - "the crashing arm allocates less, so the direction is wrong"
+                assumed the failure is DETERMINISTIC. A memory-pressure fault
+                is probabilistic, so which arm dies is luck. PF and PF+cap15
+                compile byte-identical code (still true, D54) and therefore
+                have the SAME memory demand; one of them surviving three reps
+                and the other dying in its second is exactly what a coin-flip
+                failure looks like. D54's inference of an INTERACTION was built
+                on determinism it did not have. Retract it; the partitioning
+                hypothesis (shape_partition.cc:163) is not supported by this
+                signal and should not be pursued on the strength of D54.
+            WHY SIGBUS RATHER THAN AN OOM KILL, which is what makes the clean
+            dmesg misleading: the guest kernel never has to kill anything. The
+            mapping succeeds -- mmap only reserves -- and the failure happens at
+            FIRST TOUCH, when the page cannot be provided. In a ballooned or
+            host-overcommitted guest that surfaces as BUS_ADRERR, whose literal
+            meaning is that the physical address does not exist. No OOM killer
+            runs, so no OOM line is logged.
+            RULED OUT WHILE LOOKING, which is what pins it to first-touch: the
+            other candidate was reserveAllocationSpace's mmap FAILING
+            (contiguous_section_memory_manager.cc:101). That path LOG(ERROR)s
+            and returns, leaving zero-sized blocks, and Allocate then hits its
+            bounds check at :146 and returns nullptr -- a null write, i.e.
+            SIGSEGV. We observed SIGBUS. So the reservation succeeded and the
+            pages could not be backed.
+            THE LINK TO PF IS THE ONE THING THAT IS NOT SPECULATIVE.
+            ContiguousSectionMemoryManager reserves ONE CONTIGUOUS mapping
+            sized for a whole module's code + rodata + rwdata (:96-104). PF's
+            code bloat is measured, not assumed: on the private set its compile
+            times go 3.3s -> 62.5s and 13.0s -> 93.7s (D55), and compile time
+            here is essentially LLVM work over emitted code. So PF is asking
+            for far larger CONTIGUOUS JIT reservations than the baseline, and
+            contiguity makes a request much more likely to fail than the same
+            bytes in pieces.
+            THIS PROMOTES THE COMPILE-BLOAT FINDING FROM A PERFORMANCE
+            COMPLAINT TO A ROBUSTNESS ONE. It is not merely that PF makes a
+            93-second compile; it is that on a memory-constrained machine PF's
+            code size can make compilation FAIL. That is a blocker of a
+            different kind, and it is independent of the machine's core count.
+            ADJACENT DEFECT WORTH FIXING REGARDLESS OF THIS CRASH: a failed
+            reservation at :101 is only LOG(ERROR)ed. allocateCodeSection then
+            returns nullptr, which LLVM's SectionMemoryManager API does not
+            expect -- the interface has no way to say "out of memory". A JIT
+            allocation failure should surface as an absl::Status from the
+            compiler, not as a fault in RuntimeDyld. This is pre-existing and
+            not caused by anything in this project.
+            WHAT WOULD SETTLE THE REMAINING QUESTION, cheapest first:
+              1. WHICH MODULE crashed. The prediction is that it is one of the
+                 compile blowups, h808b635f (62.5s) or h309127af (93.7s).
+              2. Re-run mine-both. Same module every time => deterministic and
+                 D54 deserves a second look; a different module or no crash =>
+                 environmental, as D56 argues.
+              3. /usr/bin/time -v on the worst compile module, base vs PF, to
+                 put a number on the bloat in BYTES rather than in seconds.
+                 That number is worth having for its own sake.
+              4. grep the full log for "allocateMappedMemory failed" -- if it
+                 IS there, the reservation failed after all and the fault is
+                 the nullptr path, not first touch.
 2026-08-24  D55: *** THE SPLIT LANDS. D53's P1 AND P2 BOTH CONFIRMED, AND THE
             ANSWER IS "BOTH CAUSES", WITH THE PRIVATE HLOs THE BIGGER HALF. ***
             All four numbers below are the SAME CODE; the first column is this
