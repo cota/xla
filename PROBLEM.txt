@@ -1,9 +1,16 @@
 ================================================================================
 PROBLEM.txt — Adopt XLA:GPU's PriorityFusion mechanism for XLA:CPU
 ================================================================================
-STATUS:    P1-P5 COMPLETE. Default OFF. P6/P7/P8 queued (section 5).
-           *** READ D50 AND D51 FIRST. THEY REFRAME EVERYTHING. ***
-           On this 34-benchmark suite, on this 224-core box:
+STATUS:    P1-P5 COMPLETE. Default OFF, AND NOW STAYING OFF (D52). P6/P7/P8
+           queued (section 5).
+           *** READ D52 FIRST, THEN D50 AND D51. ***
+           D52 (2026-08-24): the private 70-HLO run on the user's own machine
+           inverts everything below -- PF 0.914x exec / 0.799x compile, and
+           the cap=15 CONTROL arm inverted just as hard (1.043x -> 0.856x).
+           Two variables moved at once (HLO set AND machine); the free
+           disambiguation is `pf_bench.py compare --only public` on the data
+           already taken. An unexplained CRASH in the PF+cap15 arm outranks it.
+           On the 34-benchmark public suite, on this 224-core box:
              - fusion itself is worth ~1.5x (up to 5.3x)  [D51]
              - the existing rule-based pass already captures ~all of it
              - priority fusion vs rule-based is worth 1.054x       [D24/D26]
@@ -13,12 +20,13 @@ STATUS:    P1-P5 COMPLETE. Default OFF. P6/P7/P8 queued (section 5).
               real speedup lives in ParallelTaskAssigner. Hence P6 before P7.
            SCOPE: D49. This suite is dominated by library dots, sorts and
            sub-millisecond toys, so it may simply not be fusion-sensitive.
-           Every conclusion above is scoped to it until the private-HLO
-           evaluation runs (commands in D49; pf_bench.py --hlo / --hlo-list).
-           NEXT ACTION: P6-a, measure the real speedup curves (D42), OR the
-           private-HLO evaluation if those HLOs are available first -- that one
-           can invert D50 and is therefore higher value.
-UPDATED:   2026-08-16
+           That evaluation has now RUN and did not confirm the hoped-for
+           result -- see D52.
+           NEXT ACTION: (1) triage the D52 crash; (2) split the D52 data
+           with --only public / --only private to find out whether the machine
+           or the HLO set caused the inversion; (3) then P6-a (D42), whose
+           target is now explicitly a fitted p*, never a constant cap.
+UPDATED:   2026-08-24
 BRANCH:    pf-cpu
 BASE SHA:  75216e7027
 
@@ -595,6 +603,8 @@ HARNESS: ./pf_bench.py at the repo root. BUILT AND WORKING (2026-08-16).
     bazel build -c opt //xla/backends/cpu/benchmarks:hlo_benchmark_test   # once
     ./pf_bench.py run --tag <name> --set fast --reps 7 [--xla-flags=...]
     ./pf_bench.py compare --base <tag> --cand <tag>
+        [--only fast|public|private|@FILE|a,b,c]   # subset, no re-measurement
+        [--anon]                                   # hashed benchmark names
 
   Results land in pf_results/<tag>/rep*.json (+ meta.json recording git sha,
   flag string and benchmark list). Sets: fast (8 benchmarks), full (all 37 in
@@ -770,9 +780,11 @@ measures the flag change. Do not mix them up.
     baseline-a / baseline-b       P0-c fast-set noise floor
     pinned-a / pinned-b           the REJECTED NUMA pinning experiment (R-13)
 
-  NOT PRESENT, and named only as a proposed convention for future runs on
-  private HLOs (D49): mine-base, mine-base-b, mine-pf, mine-cap15,
-  mine-nofuse. These do not exist yet.
+  NOT IN THIS REPO, but MEASURED 2026-08-24 on the user's own machine over a
+  private 70-HLO superset (D52), and reported only as geomeans: mine-base (3
+  reps), mine-pf, mine-cap15, mine-both (1 rep, crashed in rep 2). mine-base-b
+  and mine-nofuse were NOT run, so that set has no true noise floor and no
+  size-of-the-pie number. The raw JSON lives on the user's box, not here.
 
 ================================================================================
 8. DECISION LOG   (append; never rewrite history here)
@@ -852,6 +864,77 @@ measures the flag change. Do not mix them up.
             the P2 gate, when the GPU subclass is real and the count is known
             to be final rather than predicted. If P2 needs even one hook that
             mutates queue state, fall back to D8 option (a).
+2026-08-24  D52: *** THE PRIVATE-HLO RUN INVERTS BOTH RESULTS, AND THE CONTROL
+            ARM INVERTED TOO. *** User ran the D49 protocol on a private
+            70-benchmark set that is a SUPERSET of the committed 34, on the
+            user's own machine (NOT this 224-core box). Exec geomean vs the
+            same baseline:
+                                      public 34 (here)   private 70 (user)
+                priority fusion            1.054x             0.914x
+                cap=15 alone (OLD pass)    1.043x             0.856x
+                both together              1.040x             0.839x
+                WORST, priority fusion     0.896x             0.142x
+            Compile geomean: PF 0.799x with a WORST of 0.052x (a 19x compile
+            blowup on one module); cap15 compile is 0.969x and "both" is
+            0.798x -- i.e. the compile regression is priority fusion's alone,
+            which is at least internally consistent with D27 (code bloat).
+            THE CENTRAL OBSERVATION: cap=15 does not touch fusion at all. It is
+            the control arm, and it swung by 19 percentage points. No property
+            of the fusion cost model can explain that, so DO NOT yet read
+            0.914x as "priority fusion is bad on real workloads". Two variables
+            moved at once -- the HLO set AND the machine -- and the control arm
+            says at least one of them affects everything.
+            THE DISAMBIGUATION IS FREE, because the set is a superset: compare
+            the SAME tags restricted to the 34 public stems. pf_bench.py
+            compare now takes --only public / --only private / --only @FILE
+            (and --anon for shareable per-benchmark rows). Outcomes:
+              - public 34 on the user's box also ~0.9x  => the machine is the
+                variable. Every constant in CpuCostModelOptions was tuned on
+                224 cores; llc_bytes/l2_bytes_per_thread/dram_bw are fixed
+                defaults and only `threads` follows the machine
+                (FromModuleConfig, cpu_performance_model.cc:156). A cap of 15
+                also means something completely different on a smaller box.
+              - public 34 still ~1.05x, private 36 drag it down => the HLO set
+                is the variable, and the D49 hypothesis is answered in the
+                OPPOSITE direction from the one it hoped for: on
+                fusion-sensitive workloads priority fusion is WORSE, not
+                better.
+            WHAT IS ALREADY SAFE TO CONCLUDE, either way:
+              1. P5-d is dead. Do not propose flipping the default. Whatever
+                 the cause, there exists a real, reachable workload set where
+                 the flag is a 9% execution and 20% compile regression with
+                 7x and 19x tails.
+              2. D47's "one-line partition cap reproduces 80% of the win" does
+                 NOT generalise. A GLOBAL CONSTANT cap flips sign between
+                 sets/machines. This does not weaken P6 -- it is the strongest
+                 argument yet FOR P6-b's shape, a fitted per-kernel p*(work,
+                 bytes) rather than any constant. What P6 must not ship is a
+                 number; it must ship a model.
+              3. Non-additivity holds a third time, now on the losing side. If
+                 the two effects were independent the "both" arm would be
+                 0.782x; it measured 0.839x. PF on top of cap15 is
+                 0.839/0.856 = 0.980x, inside the noise floor => still ~zero
+                 independent contribution, exactly as D50 found on the win
+                 side.
+            STATISTICAL CAVEATS, recorded so these numbers are not over-read:
+              - mine-base-b was never run, so the printed 2.79% threshold is
+                NOT a base-vs-base-b pair. pf_noise.py silently pools only the
+                tags that exist (pool() globs a missing dir to nothing), so it
+                bootstrapped mine-base's own 3 reps against themselves -- a
+                within-tag floor that cannot see session drift, and optimistic.
+                Only the n=1 row could be produced (trial() needs 2n samples).
+                The conservative comparison floor is this project's own 1-rep
+                full-set p99, 4.65%. All three effects (8.6%, 14.4%, 16.1%)
+                clear even that, so the SIGNS are safe; the third decimal is
+                not.
+              - the "both" arm is 1 rep: it crashed in rep 2.
+              - mine-nofuse never ran, so the size of the pie on this set is
+                unknown.
+            *** A CRASH OUTRANKS ALL OF THE ABOVE. *** priority fusion +
+            cap=15 crashed during rep 2 while PF alone completed 3 reps. Given
+            the 19x compile blowup on the same arm, OOM from code duplication
+            is the leading hypothesis and D19's softmax hazard is the one that
+            would be worst. Triage it before any further measurement.
 2026-08-17  D50: *** THE TWO WINS ARE NOT ADDITIVE. THEY ARE THE SAME WIN. ***
             Full suite, 3 reps, same baseline, p99 threshold 3.1%:
                 priority fusion alone      1.054x

@@ -28,6 +28,7 @@ Design notes (why it looks like this):
 """
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -209,11 +210,67 @@ def stats(vals):
     return med, spread
 
 
+def resolve_only(spec):
+    """--only SPEC -> a set of benchmark STEMS, or None for 'everything'.
+
+    SPEC is one of:
+      fast              the iteration subset (FAST_SET)
+      public            every stem committed under xla/backends/cpu/benchmarks/hlo/
+      private           everything that is NOT public (the complement)
+      @FILE             one stem per line, # comments allowed
+      a,b,c             an explicit comma-separated list
+
+    'public'/'private' exist so a run over a SUPERSET of the committed suite can
+    be split into "the benchmarks the published numbers were measured on" and
+    "the ones that are new", with no re-measurement. When a result inverts, that
+    split is the first thing to look at.
+    """
+    if not spec:
+        return None
+    if spec == "fast":
+        return set(FAST_SET)
+    if spec in ("public", "private"):
+        return {"__%s__" % spec}
+    if spec.startswith("@"):
+        out = set()
+        for line in pathlib.Path(spec[1:]).read_text().splitlines():
+            line = line.split("#", 1)[0].strip()
+            if line:
+                out.add(line)
+        return out
+    return {s.strip() for s in spec.split(",") if s.strip()}
+
+
+def anon_id(stem):
+    """Stable, name-free id for a benchmark stem.
+
+    Same stem -> same id in every tag and in both the exec and compile tables,
+    so per-benchmark rows from a private HLO set can be shared and cross-
+    referenced without disclosing the model names.
+    """
+    return "h" + hashlib.sha256(stem.encode()).hexdigest()[:8]
+
+
 def compare(args):
     base, cand = load(args.base), load(args.cand)
     names = sorted(set(base) & set(cand))
     if not names:
         raise SystemExit("no benchmarks in common")
+
+    only = resolve_only(getattr(args, "only", None))
+    if only is not None:
+        keep = lambda stem: stem in only
+        if only == {"__public__"} or only == {"__private__"}:
+            public = {f.stem for f in HLO_DIR.glob("*.hlo")}
+            if not public:
+                raise SystemExit(f"no .hlo files under {HLO_DIR}")
+            if only == {"__public__"}:
+                keep = lambda stem: stem in public
+            else:
+                keep = lambda stem: stem not in public
+        names = [n for n in names if keep(n.split("/", 1)[1])]
+    if not names:
+        raise SystemExit("--only selected no benchmarks")
 
     for prefix, title in (
         ("BM_HloModule/", "EXECUTION (real_time)"),
@@ -233,7 +290,8 @@ def compare(args):
             c_med, c_spr = stats(cand[n]["real"])
             ratio = b_med / c_med if c_med else float("nan")
             ratios.append(ratio)
-            short = n[len(prefix) :][:43]
+            stem = n[len(prefix) :]
+            short = (anon_id(stem) if args.anon else stem)[:43]
             print(
                 f"{short:<44} {b_med / 1e6:>10.3f} {c_med / 1e6:>10.3f} "
                 f"{ratio:>7.3f}x {b_spr:>6.1f}% {c_spr:>6.1f}%"
@@ -275,6 +333,17 @@ def main():
     c = sub.add_parser("compare", help="compare two measurements")
     c.add_argument("--base", required=True)
     c.add_argument("--cand", required=True)
+    c.add_argument("--only", default=None, metavar="SPEC",
+                   help="restrict to a subset: 'fast', 'public' (the stems "
+                        "committed under benchmarks/hlo/), 'private' (the "
+                        "complement), '@FILE' (one stem per line) or a "
+                        "comma-separated list. Lets a run over a superset of "
+                        "the committed suite be split without re-measuring.")
+    c.add_argument("--anon", action="store_true",
+                   help="replace benchmark names with stable hashed ids, so "
+                        "per-benchmark rows from private HLOs can be shared. "
+                        "The same stem gets the same id in every tag and in "
+                        "both tables.")
     c.set_defaults(func=compare)
 
     args = ap.parse_args()
