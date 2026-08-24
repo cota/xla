@@ -625,7 +625,13 @@ HARNESS: ./pf_bench.py at the repo root. BUILT AND WORKING (2026-08-16).
         [--anon]                                   # hashed benchmark names
 
   Results land in pf_results/<tag>/rep*.json (+ meta.json recording git sha,
-  flag string and benchmark list). Sets: fast (8 benchmarks), full (all 37 in
+  flag string and benchmark list) and the FULL console output of every rep in
+  pf_results/<tag>/rep*.log. The log is kept unconditionally: --benchmark_out
+  is written once at the end, so a run that dies leaves no JSON at all, and the
+  run that dies is the one whose output matters most. On a non-zero exit the
+  harness also names the benchmark that was in flight, which it can do because
+  hlo_benchmark_test.cc:149-163 registers every execution benchmark before
+  every compile benchmark, both in --hlo_paths order. Sets: fast (8 benchmarks), full (all 37 in
   hlo/), huge (huge_hlo/), all.
 
   Properties that matter:
@@ -948,9 +954,15 @@ measures the flag change. Do not mix them up.
               3. /usr/bin/time -v on the worst compile module, base vs PF, to
                  put a number on the bloat in BYTES rather than in seconds.
                  That number is worth having for its own sake.
-              4. grep the full log for "allocateMappedMemory failed" -- if it
-                 IS there, the reservation failed after all and the fault is
-                 the nullptr path, not first touch.
+              4. grep for "allocateMappedMemory failed" -- if it IS there,
+                 the reservation failed after all and the fault is the nullptr
+                 path, not first touch. NOTE THIS CANNOT BE DONE ON THE RUN
+                 THAT ALREADY CRASHED: at the time, pf_bench.py captured the
+                 subprocess output, printed the last 4000 characters of each
+                 stream to a terminal and kept NOTHING. That is fixed -- every
+                 rep now writes pf_results/<tag>/rep<N>.log in full -- but the
+                 evidence from the original crash is gone and item 4 requires
+                 reproducing it.
 2026-08-24  D55: *** THE SPLIT LANDS. D53's P1 AND P2 BOTH CONFIRMED, AND THE
             ANSWER IS "BOTH CAUSES", WITH THE PRIVATE HLOs THE BIGGER HALF. ***
             All four numbers below are the SAME CODE; the first column is this

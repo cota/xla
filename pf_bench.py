@@ -128,6 +128,29 @@ def check_machine_idle(threshold=4.0):
         raise SystemExit(f"load average still {load1:.1f} after 10min; aborting")
 
 
+def expected_order(paths):
+    """The order the benchmark binary runs things in.
+
+    hlo_benchmark_test.cc:149-163 registers EVERY execution benchmark first, in
+    --hlo_paths order, and only then every compile benchmark in the same order.
+    So the sequence is fully determined by the path list, and the benchmark that
+    was in flight when a run died is the first one that never reported.
+    """
+    stems = [p.stem for p in paths]
+    return ([f"BM_HloModule/{s}" for s in stems] +
+            [f"BM_CompileHloModule/{s}" for s in stems])
+
+
+def completed_benchmarks(console_output):
+    """Names that reported a result, from the human-readable console format."""
+    done = set()
+    for line in console_output.splitlines():
+        tok = line.split(maxsplit=1)
+        if tok and tok[0].startswith(("BM_HloModule/", "BM_CompileHloModule/")):
+            done.add(tok[0].removesuffix("/process_time"))
+    return done
+
+
 def run(args):
     if not BINARY.exists():
         raise SystemExit(
@@ -168,7 +191,11 @@ def run(args):
             "--hlo_paths_absolute",
             "--hlo_paths=" + ",".join(str(p) for p in paths),
             "--benchmark_filter=.",
-            "--benchmark_format=json",
+            # Console stays human-readable ON PURPOSE: it prints one line per
+            # benchmark AS IT COMPLETES, which is the only way to identify the
+            # benchmark that was in flight when a run dies. The machine-readable
+            # results are unaffected -- they go to --benchmark_out below, which
+            # is written once at the end and is therefore lost on a crash.
             f"--benchmark_out={out}",
             "--benchmark_out_format=json",
         ]
@@ -177,9 +204,27 @@ def run(args):
         print(f"[{args.tag}] rep {rep + 1}/{args.reps} ...", flush=True)
         t0 = time.time()
         proc = subprocess.run(cmd, capture_output=True, text=True)
+        # ALWAYS keep the full streams. A crashing run is the one whose output
+        # matters most and the one that used to be discarded: the previous code
+        # printed the last 4000 characters to a terminal and kept nothing, so a
+        # signal, a stack trace and any "failed to allocate" line above it were
+        # gone the moment the scrollback was lost.
+        log = outdir / f"rep{rep}.log"
+        log.write_text(
+            f"$ {' '.join(cmd)}\n\n===== stdout =====\n{proc.stdout}"
+            f"\n===== stderr =====\n{proc.stderr}"
+        )
         if proc.returncode != 0:
             sys.stderr.write(proc.stdout[-4000:])
             sys.stderr.write(proc.stderr[-4000:])
+            print(f"\nfull output kept at {log}", file=sys.stderr)
+            done = completed_benchmarks(proc.stdout)
+            expected = expected_order(paths)
+            pending = [b for b in expected if b not in done]
+            if pending:
+                print(f"died in or before: {pending[0]}"
+                      f"   ({len(done)}/{len(expected)} completed)",
+                      file=sys.stderr)
             raise SystemExit(f"benchmark failed (rc={proc.returncode})")
         print(f"    done in {time.time() - t0:.0f}s -> {out}", flush=True)
 
